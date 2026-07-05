@@ -1,0 +1,461 @@
+"use client";
+
+import { useState, useMemo, useEffect } from "react";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { fetchChats, searchUsers, accessOrCreateChat } from "@/lib/api";
+import { User, ChatData } from "@/app/chat/page";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { useTheme } from "next-themes";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import {
+  Plus,
+  Search,
+  Loader2,
+  MessageSquarePlus,
+  Sparkles,
+  Settings,
+  Sun,
+  Moon,
+} from "lucide-react";
+/**
+ * Sidebar — Premium redesign
+ * ---------------------------------------------
+ *  Palette (dark):
+ *    bg #0B0F14 · surface #141A22 · elevated #1D2632
+ *    primary #2EE6D6 · hover #6EF5E6 · glow #9BF9F0
+ *    text #F7F9FC · secondary #AAB4C2 · muted #667085
+ *    border #2B3643
+ *
+ *  Light theme uses complementary neutrals + same teal accent.
+ *  Functionality is 100% preserved. All new state is UI-only.
+ * ---------------------------------------------
+ */
+export default function Sidebar({
+  user,
+  selectedChat,
+  setSelectedChat,
+}: {
+  user: User;
+  selectedChat: ChatData | null;
+  setSelectedChat: (chat: ChatData) => void;
+}) {
+  const queryClient = useQueryClient();
+
+  // ← add to top imports
+  // …inside component:
+  const { resolvedTheme, setTheme } = useTheme();
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []); // avoid hydration mismatch
+
+  const [search, setSearch] = useState("");
+  const [searchResults, setSearchResults] = useState<User[]>([]);
+  const [isDialogOpen, setIsDialogOpen] = useState(false);
+  const [filter, setFilter] = useState(""); // sidebar-local filter (UI only)
+
+  const { data: chats, isLoading } = useQuery({
+    queryKey: ["chats", user.token],
+    queryFn: () => fetchChats(user.token),
+  });
+
+  const searchMutation = useMutation({
+    mutationFn: (query: string) => searchUsers(query, user.token),
+    onSuccess: (data) => setSearchResults(data),
+  });
+
+  const createChatMutation = useMutation({
+    mutationFn: (targetUserId: string) =>
+      accessOrCreateChat(targetUserId, user.token),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ["chats", user.token] });
+      setSelectedChat(data);
+      setIsDialogOpen(false);
+      setSearch("");
+      setSearchResults([]);
+    },
+  });
+
+  const handleSearch = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!search) return;
+    searchMutation.mutate(search);
+  };
+
+  const getChatName = (loggedUser: User, chatUsers: User[]) => {
+    if (!chatUsers || chatUsers.length < 2) return "Unknown Chat";
+    return chatUsers[0]._id === loggedUser._id
+      ? chatUsers[1].name
+      : chatUsers[0].name;
+  };
+
+  const filteredChats = useMemo(() => {
+    if (!chats) return [] as ChatData[];
+    if (!filter.trim()) return chats;
+    const q = filter.toLowerCase();
+    return chats.filter((c: ChatData) => {
+      const name = c.isGroupChat ? c.chatName : getChatName(user, c.users);
+      return name?.toLowerCase().includes(q);
+    });
+  }, [chats, filter, user]);
+
+  return (
+    <aside
+      className={`${
+        selectedChat ? "hidden md:flex" : "flex"
+      } relative h-full w-full flex-col border-r border-zinc-200/70 bg-white md:w-[340px] lg:w-[380px] dark:border-[#2B3643]/60 dark:bg-[#0B0F14]`}
+    >
+      {/* Ambient teal glow (decorative, GPU-cheap) */}
+      <div
+        aria-hidden
+        className="pointer-events-none absolute -top-24 -left-16 h-64 w-64 rounded-full bg-teal-300/20 blur-3xl dark:bg-[#2EE6D6]/10"
+      />
+
+      {/* ── HEADER ─────────────────────────────────────── */}
+      <div className="relative z-10 flex items-center justify-between gap-2 px-5 pt-5 pb-3">
+        <div className="flex items-center gap-2.5">
+          <div className="relative flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#2EE6D6] to-[#0EA5A2] shadow-lg shadow-[#2EE6D6]/30 ring-1 ring-white/40 dark:ring-white/10">
+            <Sparkles className="h-4 w-4 text-[#062421]" strokeWidth={2.5} />
+          </div>
+          <div className="leading-tight">
+            <h2 className="text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-[#F7F9FC]">
+              Nexus
+            </h2>
+            <p className="text-[11px] font-medium text-zinc-500 dark:text-[#667085]">
+              {chats?.length ?? 0} conversations
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="icon"
+            onClick={() =>
+              setTheme(resolvedTheme === "dark" ? "light" : "dark")
+            }
+            className="h-8 w-8 rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:text-[#AAB4C2] dark:hover:bg-[#1D2632] dark:hover:text-[#F7F9FC]"
+            aria-label="Toggle theme"
+          >
+            {mounted && resolvedTheme === "dark" ? (
+              <Sun className="h-4 w-4" />
+            ) : (
+              <Moon className="h-4 w-4" />
+            )}
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-8 w-8 rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:text-[#AAB4C2] dark:hover:bg-[#1D2632] dark:hover:text-[#F7F9FC]"
+            aria-label="Settings"
+          >
+            <Settings className="h-4 w-4" />
+          </Button>
+        </div>
+      </div>
+
+      {/* ── SEARCH + NEW ───────────────────────────────── */}
+      <div className="relative z-10 flex items-center gap-2 px-5 pb-3">
+        <div className="group relative flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-400 transition-colors group-focus-within:text-[#2EE6D6] dark:text-[#667085]" />
+          <Input
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Search conversations"
+            className="h-10 rounded-xl border-zinc-200/80 bg-zinc-100/70 pl-9 text-sm text-zinc-900 placeholder:text-zinc-400 shadow-none transition-all focus-visible:border-[#2EE6D6]/60 focus-visible:bg-white focus-visible:ring-2 focus-visible:ring-[#2EE6D6]/25 dark:border-[#2B3643]/60 dark:bg-[#141A22] dark:text-[#F7F9FC] dark:placeholder:text-[#667085] dark:focus-visible:bg-[#1D2632]"
+          />
+        </div>
+
+        <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
+          <DialogTrigger asChild>
+            <Button
+              size="icon"
+              className="h-10 w-10 shrink-0 rounded-xl bg-gradient-to-br from-[#2EE6D6] to-[#0EA5A2] text-[#062421] shadow-md shadow-[#2EE6D6]/25 transition-all hover:scale-[1.03] hover:shadow-[#2EE6D6]/40 active:scale-95"
+              aria-label="New conversation"
+            >
+              <Plus className="h-5 w-5" strokeWidth={2.5} />
+            </Button>
+          </DialogTrigger>
+
+          <DialogContent className="sm:max-w-md dark:border-[#2B3643] dark:bg-[#141A22]">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2 dark:text-[#F7F9FC]">
+                <MessageSquarePlus className="h-5 w-5 text-[#2EE6D6]" />
+                Start a new chat
+              </DialogTitle>
+              <DialogDescription className="dark:text-[#AAB4C2]">
+                Find someone by their name or email address.
+              </DialogDescription>
+            </DialogHeader>
+
+            <form
+              onSubmit={handleSearch}
+              className="flex items-center space-x-2 pt-1"
+            >
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-400 dark:text-[#667085]" />
+                <Input
+                  placeholder="Search name or email…"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  className="h-10 rounded-xl pl-9 dark:border-[#2B3643] dark:bg-[#1D2632] dark:text-[#F7F9FC] dark:placeholder:text-[#667085]"
+                />
+              </div>
+              <Button
+                type="submit"
+                size="icon"
+                disabled={searchMutation.isPending}
+                className="h-10 w-10 rounded-xl bg-gradient-to-br from-[#2EE6D6] to-[#0EA5A2] text-[#062421] hover:from-[#6EF5E6] hover:to-[#2EE6D6]"
+              >
+                {searchMutation.isPending ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Search className="h-4 w-4" strokeWidth={2.5} />
+                )}
+              </Button>
+            </form>
+
+            <ScrollArea className="h-[320px] w-full rounded-xl border p-2 dark:border-[#2B3643]">
+              {searchMutation.isPending && (
+                <div className="flex flex-col items-center justify-center gap-2 py-10 text-sm text-zinc-500 dark:text-[#AAB4C2]">
+                  <Loader2 className="h-5 w-5 animate-spin text-[#2EE6D6]" />
+                  Searching users…
+                </div>
+              )}
+              {!searchMutation.isPending && searchResults.length === 0 && (
+                <div className="flex flex-col items-center justify-center gap-1 py-10 text-center text-xs text-zinc-500 dark:text-[#667085]">
+                  <Search className="mb-1 h-5 w-5 opacity-40" />
+                  Type a name or email and press search
+                </div>
+              )}
+              <div className="space-y-1">
+                {searchResults.map((searchUser) => (
+                  <button
+                    key={searchUser._id}
+                    type="button"
+                    onClick={() => createChatMutation.mutate(searchUser._id)}
+                    className="group flex w-full cursor-pointer items-center gap-3 rounded-xl p-2.5 text-left transition-all hover:bg-zinc-100 dark:hover:bg-[#1D2632]"
+                  >
+                    <Avatar className="h-10 w-10 ring-2 ring-transparent transition-all group-hover:ring-[#2EE6D6]/30">
+                      <AvatarImage
+                        src={`https://api.dicebear.com/7.x/initials/svg?seed=${searchUser.name}`}
+                      />
+                      <AvatarFallback className="bg-gradient-to-br from-[#2EE6D6]/30 to-[#0EA5A2]/30 text-xs font-semibold text-teal-900 dark:text-[#9BF9F0]">
+                        {searchUser.name.charAt(0)}
+                      </AvatarFallback>
+                    </Avatar>
+                    <div className="flex flex-col overflow-hidden">
+                      <span className="truncate text-sm font-semibold text-zinc-900 dark:text-[#F7F9FC]">
+                        {searchUser.name}
+                      </span>
+                      <span className="truncate text-xs text-zinc-500 dark:text-[#AAB4C2]">
+                        {searchUser.email}
+                      </span>
+                    </div>
+                    <div className="ml-auto text-[10px] font-medium uppercase tracking-wider text-[#2EE6D6] opacity-0 transition-opacity group-hover:opacity-100">
+                      Start ↵
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </ScrollArea>
+          </DialogContent>
+        </Dialog>
+      </div>
+
+      {/* Section label */}
+      <div className="relative z-10 flex items-center justify-between px-5 pt-1 pb-2">
+        <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-400 dark:text-[#667085]">
+          Recent
+        </span>
+        <span className="text-[10px] font-medium text-zinc-400 dark:text-[#667085]">
+          {filteredChats.length}
+        </span>
+      </div>
+
+      {/* ── CONVERSATION LIST ─────────────────────────── */}
+      <ScrollArea className="relative z-10 flex-1 px-2 pb-4">
+        {isLoading && (
+          <div className="space-y-2 px-3 pt-2">
+            {[0, 1, 2, 3, 4].map((i) => (
+              <div
+                key={i}
+                className="flex items-center gap-3 rounded-xl p-3"
+                style={{ opacity: 1 - i * 0.15 }}
+              >
+                <div className="h-10 w-10 animate-pulse rounded-full bg-zinc-200 dark:bg-[#1D2632]" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-3 w-1/2 animate-pulse rounded bg-zinc-200 dark:bg-[#1D2632]" />
+                  <div className="h-2.5 w-3/4 animate-pulse rounded bg-zinc-100 dark:bg-[#141A22]" />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {!isLoading && filteredChats.length === 0 && (
+          <div className="flex flex-col items-center justify-center gap-3 px-6 pt-14 text-center">
+            <div className="relative flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-[#2EE6D6]/15 to-[#0EA5A2]/10 ring-1 ring-[#2EE6D6]/20">
+              <MessageSquarePlus className="h-6 w-6 text-[#2EE6D6]" />
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-zinc-800 dark:text-[#F7F9FC]">
+                No conversations yet
+              </p>
+              <p className="mt-1 text-xs text-zinc-500 dark:text-[#AAB4C2]">
+                Tap the <span className="font-medium text-[#2EE6D6]">+</span>{" "}
+                button to start your first chat.
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-1">
+          {filteredChats.map((chat: ChatData) => {
+            const displayName = chat.isGroupChat
+              ? chat.chatName
+              : getChatName(user, chat.users);
+            const isSelected = selectedChat?._id === chat._id;
+            const latest = chat.latestMessage;
+            const isSelf = latest?.sender?._id === user._id;
+
+            return (
+              <button
+                key={chat._id}
+                type="button"
+                onClick={() => setSelectedChat(chat)}
+                className={`group relative flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all duration-200 ${
+                  isSelected
+                    ? "bg-gradient-to-r from-[#2EE6D6]/15 via-[#2EE6D6]/5 to-transparent shadow-sm ring-1 ring-[#2EE6D6]/25 dark:from-[#2EE6D6]/15 dark:via-[#141A22] dark:to-[#141A22]"
+                    : "hover:bg-zinc-100/70 dark:hover:bg-[#141A22]"
+                }`}
+              >
+                {/* Left accent bar for active state */}
+                <span
+                  className={`absolute top-3 bottom-3 left-0 w-[3px] rounded-full bg-gradient-to-b from-[#2EE6D6] to-[#0EA5A2] transition-all ${
+                    isSelected ? "opacity-100" : "opacity-0"
+                  }`}
+                />
+
+                <div className="relative shrink-0">
+                  <Avatar className="h-11 w-11 ring-2 ring-transparent transition-all group-hover:ring-[#2EE6D6]/25">
+                    <AvatarImage
+                      src={`https://api.dicebear.com/7.x/initials/svg?seed=${displayName}`}
+                    />
+                    <AvatarFallback className="bg-gradient-to-br from-[#2EE6D6]/25 to-[#0EA5A2]/25 text-sm font-semibold text-teal-900 dark:text-[#9BF9F0]">
+                      {displayName?.charAt(0)}
+                    </AvatarFallback>
+                  </Avatar>
+                  {/* Online dot (decorative) */}
+                  <span className="absolute -right-0.5 -bottom-0.5 flex h-3 w-3 items-center justify-center rounded-full bg-white dark:bg-[#0B0F14]">
+                    <span className="h-2 w-2 rounded-full bg-[#2EE6D6] shadow-[0_0_8px_#2EE6D6]" />
+                  </span>
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span
+                      className={`truncate text-sm font-semibold tracking-tight ${
+                        isSelected
+                          ? "text-zinc-900 dark:text-[#F7F9FC]"
+                          : "text-zinc-800 dark:text-[#F7F9FC]"
+                      }`}
+                    >
+                      {displayName}
+                    </span>
+                    {latest && (
+                      <span className="shrink-0 text-[10px] font-medium tabular-nums text-zinc-400 dark:text-[#667085]">
+                        {formatShortTime((latest as any).createdAt)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 flex items-center gap-1.5">
+                    {latest ? (
+                      <>
+                        {isSelf && (
+                          <span className="text-[11px] font-medium text-[#2EE6D6]">
+                            You:
+                          </span>
+                        )}
+                        <span className="truncate text-xs text-zinc-500 dark:text-[#AAB4C2]">
+                          {latest.content}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-xs italic text-zinc-400 dark:text-[#667085]">
+                        No messages yet
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </ScrollArea>
+
+      {/* ── FOOTER (current user) ─────────────────────── */}
+      <div className="relative z-10 mx-3 mb-3 flex items-center gap-3 rounded-2xl border border-zinc-200/70 bg-white/60 p-2.5 backdrop-blur-md dark:border-[#2B3643]/60 dark:bg-[#141A22]/60">
+        <div className="relative">
+          <Avatar className="h-9 w-9 ring-2 ring-[#2EE6D6]/30">
+            <AvatarImage
+              src={`https://api.dicebear.com/7.x/initials/svg?seed=${user.name}`}
+            />
+            <AvatarFallback className="bg-gradient-to-br from-[#2EE6D6]/40 to-[#0EA5A2]/40 text-xs font-semibold text-teal-900 dark:text-[#9BF9F0]">
+              {user.name?.charAt(0)}
+            </AvatarFallback>
+          </Avatar>
+          <span className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full bg-[#2EE6D6] ring-2 ring-white dark:ring-[#141A22]" />
+        </div>
+        <div className="min-w-0 flex-1 leading-tight">
+          <p className="truncate text-sm font-semibold text-zinc-900 dark:text-[#F7F9FC]">
+            {user.name}
+          </p>
+          <p className="truncate text-[11px] text-zinc-500 dark:text-[#AAB4C2]">
+            Active now
+          </p>
+        </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-8 w-8 rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-[#AAB4C2] dark:hover:bg-[#1D2632] dark:hover:text-[#F7F9FC]"
+          aria-label="Preferences"
+        >
+          <Settings className="h-4 w-4" />
+        </Button>
+      </div>
+    </aside>
+  );
+}
+
+/** Formats an ISO date to a compact display like "12:04" or "Mon". */
+function formatShortTime(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  }
+  const diffDays = Math.floor((now.getTime() - d.getTime()) / 86_400_000);
+  if (diffDays < 7) {
+    return d.toLocaleDateString([], { weekday: "short" });
+  }
+  return d.toLocaleDateString([], { day: "2-digit", month: "short" });
+}

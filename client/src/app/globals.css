@@ -1,0 +1,208 @@
+I've reviewed everything. Great news — the setup is mostly solid. You're on Tailwind v4 (CSS-based config, no tailwind.config file needed — arbitrary values in my components will "just work"). But I spotted 5 real issues that need fixing:
+
+🐛 Issues found
+#	Issue	Impact
+1	--font-sans in globals.css references var(--font-sans) recursively — never defined	font-sans silently falls back to browser default
+2	Nothing toggles the .dark class on <html>	Your "both themes" requirement can't work — only light will show
+3	ChatData.latestMessage type is missing _id on sender and createdAt	TypeScript errors in Sidebar (I need these for "You:" prefix + smart timestamps)
+4	lucide-react: ^1.21.0 is suspicious — that version may not exist (current stable is 0.x)	Icon imports could fail at install/build
+5	No theme toggle UI anywhere	User can't switch modes
+✅ Fix plan
+Patch globals.css — fix --font-sans, add teal palette CSS vars, override .dark to use your exact palette
+Patch layout.tsx — wire next-themes + suppress hydration warning
+Add providers/ThemeProvider.tsx (new file)
+Patch page.tsx — extend ChatData type
+Patch package.json — add next-themes, correct lucide-react if needed
+Patch Sidebar.tsx — replace Bell with a real theme toggle button (Sun/Moon)
+Here are all the updated files. Paste them over your local ones:
+
+📄 client/src/app/globals.css (REPLACE)
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+  --font-heading: var(--font-geist-sans);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar: var(--sidebar);
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+
+  /* ── Nexus custom palette (reusable everywhere) ── */
+  --color-nx-bg: var(--nx-bg);
+  --color-nx-surface: var(--nx-surface);
+  --color-nx-elevated: var(--nx-elevated);
+  --color-nx-primary: var(--nx-primary);
+  --color-nx-primary-hover: var(--nx-primary-hover);
+  --color-nx-primary-glow: var(--nx-primary-glow);
+  --color-nx-text: var(--nx-text);
+  --color-nx-text-secondary: var(--nx-text-secondary);
+  --color-nx-muted: var(--nx-muted);
+  --color-nx-border: var(--nx-border);
+}
+
+:root {
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.72 0.15 190); /* teal accent for light mode too */
+  --primary-foreground: oklch(0.145 0.05 190);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.72 0.15 190);
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  --radius: 0.625rem;
+  --sidebar: oklch(0.985 0 0);
+  --sidebar-foreground: oklch(0.145 0 0);
+  --sidebar-primary: oklch(0.72 0.15 190);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.97 0 0);
+  --sidebar-accent-foreground: oklch(0.205 0 0);
+  --sidebar-border: oklch(0.922 0 0);
+  --sidebar-ring: oklch(0.72 0.15 190);
+
+  /* Nexus palette (values are literal HEX, safe on both themes) */
+  --nx-bg: #ffffff;
+  --nx-surface: #f7f9fc;
+  --nx-elevated: #eef2f7;
+  --nx-primary: #2ee6d6;
+  --nx-primary-hover: #6ef5e6;
+  --nx-primary-glow: #9bf9f0;
+  --nx-text: #0b0f14;
+  --nx-text-secondary: #4b5563;
+  --nx-muted: #667085;
+  --nx-border: #e5e7eb;
+}
+
+.dark {
+  --background: #0b0f14;
+  --foreground: #f7f9fc;
+  --card: #141a22;
+  --card-foreground: #f7f9fc;
+  --popover: #141a22;
+  --popover-foreground: #f7f9fc;
+  --primary: #2ee6d6;
+  --primary-foreground: #062421;
+  --secondary: #1d2632;
+  --secondary-foreground: #f7f9fc;
+  --muted: #1d2632;
+  --muted-foreground: #aab4c2;
+  --accent: #1d2632;
+  --accent-foreground: #f7f9fc;
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: #2b3643;
+  --input: #2b3643;
+  --ring: #2ee6d6;
+  --chart-1: oklch(0.87 0 0);
+  --chart-2: oklch(0.556 0 0);
+  --chart-3: oklch(0.439 0 0);
+  --chart-4: oklch(0.371 0 0);
+  --chart-5: oklch(0.269 0 0);
+  --sidebar: #0b0f14;
+  --sidebar-foreground: #f7f9fc;
+  --sidebar-primary: #2ee6d6;
+  --sidebar-primary-foreground: #062421;
+  --sidebar-accent: #1d2632;
+  --sidebar-accent-foreground: #f7f9fc;
+  --sidebar-border: #2b3643;
+  --sidebar-ring: #2ee6d6;
+
+  /* Nexus palette — dark values */
+  --nx-bg: #0b0f14;
+  --nx-surface: #141a22;
+  --nx-elevated: #1d2632;
+  --nx-text: #f7f9fc;
+  --nx-text-secondary: #aab4c2;
+  --nx-muted: #667085;
+  --nx-border: #2b3643;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+  html {
+    @apply font-sans antialiased;
+  }
+
+  /* Elegant custom scrollbars */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: color-mix(in oklch, var(--nx-muted) 40%, transparent);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in oklch, var(--nx-primary) 60%, transparent);
+  }
+
+  /* Smooth theme transitions */
+  html {
+    color-scheme: light dark;
+  }
+  html,
+  body {
+    transition: background-color 200ms ease, color 200ms ease;
+  }
+}
