@@ -4,39 +4,21 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Sidebar from "@/components/chat/Sidebar";
 import ChatBox from "@/components/chat/ChatBox";
-
-export interface User {
-  _id: string;
-  name: string;
-  email: string;
-  pic: string;
-  token: string;
-}
-
-export interface ChatData {
-  _id: string;
-  chatName: string;
-  isGroupChat: boolean;
-  users: User[];
-  latestMessage?: {
-    _id?: string;
-    content: string;
-    sender: { _id?: string; name: string };
-    createdAt?: string;
-  };
-}
+import type { AuthenticatedUser, ChatData } from "@/types/chat";
 
 export default function ChatPage() {
   const router = useRouter();
 
-  const [user, setUser] = useState<User | null | undefined>(undefined);
+  const [user, setUser] = useState<
+    AuthenticatedUser | null | undefined
+  >(undefined);
   const [selectedChat, setSelectedChat] = useState<ChatData | null>(null);
 
   useEffect(() => {
     const timer = setTimeout(() => {
       const userInfo = localStorage.getItem("userInfo");
       if (userInfo) {
-        setUser(JSON.parse(userInfo));
+        setUser(JSON.parse(userInfo) as AuthenticatedUser);
       } else {
         setUser(null);
         router.push("/");

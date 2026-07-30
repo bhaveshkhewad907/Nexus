@@ -10,12 +10,14 @@ export interface IUser extends Document {
 
 const userSchema = new Schema(
   {
-    name: { type: String, required: true, trim: true },
+    name: { type: String, required: true, trim: true, maxlength: 80 },
     email: {
       type: String,
       required: true,
       unique: true,
       trim: true,
+      lowercase: true,
+      maxlength: 254,
       match: [/.+\@.+\..+/, "Please fill a valid email address"],
     },
     password: {

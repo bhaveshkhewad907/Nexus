@@ -3,6 +3,7 @@ import { User } from "../models/userModel";
 import { generateToken } from "../config/generateToken";
 import bcrypt from "bcryptjs";
 import { AuthRequest } from "../middlewares/authMiddleware";
+import { MAX_SEARCH_LENGTH } from "../config/limits";
 
 // @route   POST /api/user/register
 export const registerUser = async (
@@ -12,12 +13,20 @@ export const registerUser = async (
   try {
     const { name, email, password, pic } = req.body;
 
-    if (!name || !email || !password) {
+    if (
+      typeof name !== "string" ||
+      !name.trim() ||
+      typeof email !== "string" ||
+      !email.trim() ||
+      typeof password !== "string" ||
+      !password
+    ) {
       res.status(400).json({ message: "Please enter all required fields" });
       return;
     }
 
-    const userExists = await User.findOne({ email });
+    const normalizedEmail = email.trim().toLowerCase();
+    const userExists = await User.findOne({ email: normalizedEmail });
 
     if (userExists) {
       res.status(400).json({ message: "User already exists" });
@@ -30,7 +39,7 @@ export const registerUser = async (
 
     const user = await User.create({
       name,
-      email,
+      email: normalizedEmail,
       password: hashedPassword,
       pic,
     });
@@ -56,8 +65,16 @@ export const authUser = async (req: Request, res: Response): Promise<void> => {
   try {
     const { email, password } = req.body;
 
+    if (typeof email !== "string" || typeof password !== "string") {
+      res.status(400).json({ message: "Invalid login request" });
+      return;
+    }
+
     // We must explicitly select the password here because we set it to 'select: false' in the model
-    const user = await User.findOne({ email }).select("+password");
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await User.findOne({ email: normalizedEmail }).select(
+      "+password",
+    );
 
     if (user && (await bcrypt.compare(password, user.password as string))) {
       res.json({
@@ -80,11 +97,20 @@ export const allUsers = async (
   res: Response,
 ): Promise<void> => {
   try {
-    const keyword = req.query.search
+    const validatedQuery = res.locals?.validatedQuery as
+      | { search?: string }
+      | undefined;
+    const rawSearch = validatedQuery?.search ?? req.query.search;
+    const search =
+      typeof rawSearch === "string"
+        ? rawSearch.trim().slice(0, MAX_SEARCH_LENGTH)
+        : undefined;
+    const escapedSearch = search?.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const keyword = escapedSearch
       ? {
           $or: [
-            { name: { $regex: req.query.search as string, $options: "i" } },
-            { email: { $regex: req.query.search as string, $options: "i" } },
+            { name: { $regex: escapedSearch, $options: "i" } },
+            { email: { $regex: escapedSearch, $options: "i" } },
           ],
         }
       : {};
@@ -92,7 +118,8 @@ export const allUsers = async (
     // Find matching users but strictly exclude the currently authenticated user
     const users = await User.find(keyword)
       .find({ _id: { $ne: req.user?._id } })
-      .select("-password"); // Extra safety layer: never return passwords here
+      .select("-password")
+      .limit(25); // Bound discovery responses and never return password hashes.
 
     res.status(200).json(users);
   } catch (error: any) {

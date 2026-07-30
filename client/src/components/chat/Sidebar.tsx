@@ -1,13 +1,19 @@
 "use client";
 
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { fetchChats, searchUsers, accessOrCreateChat } from "@/lib/api";
-import { User, ChatData } from "@/app/chat/page";
+import type {
+  AuthenticatedUser,
+  ChatData,
+  UserProfile,
+} from "@/types/chat";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import AsyncError from "@/components/chat/AsyncError";
+import ProfileAvatarImage from "@/components/chat/ProfileAvatarImage";
 import { useTheme } from "next-themes";
 import {
   Dialog,
@@ -23,7 +29,6 @@ import {
   Loader2,
   MessageSquarePlus,
   Sparkles,
-  Settings,
   Sun,
   Moon,
 } from "lucide-react";
@@ -45,24 +50,27 @@ export default function Sidebar({
   selectedChat,
   setSelectedChat,
 }: {
-  user: User;
+  user: AuthenticatedUser;
   selectedChat: ChatData | null;
   setSelectedChat: (chat: ChatData) => void;
 }) {
   const queryClient = useQueryClient();
 
-  // ← add to top imports
-  // …inside component:
   const { resolvedTheme, setTheme } = useTheme();
-  const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []); // avoid hydration mismatch
 
   const [search, setSearch] = useState("");
-  const [searchResults, setSearchResults] = useState<User[]>([]);
+  const [searchResults, setSearchResults] = useState<UserProfile[]>([]);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [filter, setFilter] = useState(""); // sidebar-local filter (UI only)
 
-  const { data: chats, isLoading } = useQuery({
+  const {
+    data: chats,
+    error: chatsError,
+    isError: isChatsError,
+    isFetching: isFetchingChats,
+    isLoading,
+    refetch: refetchChats,
+  } = useQuery({
     queryKey: ["chats", user.token],
     queryFn: () => fetchChats(user.token),
   });
@@ -86,11 +94,28 @@ export default function Sidebar({
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!search) return;
-    searchMutation.mutate(search);
+    const query = search.trim();
+    if (!query) return;
+    searchMutation.mutate(query);
   };
 
-  const getChatName = (loggedUser: User, chatUsers: User[]) => {
+  const retrySearch = () => {
+    const query = searchMutation.variables?.trim() || search.trim();
+    if (query) {
+      searchMutation.mutate(query);
+    }
+  };
+
+  const retryCreateChat = () => {
+    if (createChatMutation.variables) {
+      createChatMutation.mutate(createChatMutation.variables);
+    }
+  };
+
+  const getChatName = (
+    loggedUser: AuthenticatedUser,
+    chatUsers: UserProfile[],
+  ) => {
     if (!chatUsers || chatUsers.length < 2) return "Unknown Chat";
     return chatUsers[0]._id === loggedUser._id
       ? chatUsers[1].name
@@ -98,10 +123,10 @@ export default function Sidebar({
   };
 
   const filteredChats = useMemo(() => {
-    if (!chats) return [] as ChatData[];
+    if (!chats) return [];
     if (!filter.trim()) return chats;
     const q = filter.toLowerCase();
-    return chats.filter((c: ChatData) => {
+    return chats.filter((c) => {
       const name = c.isGroupChat ? c.chatName : getChatName(user, c.users);
       return name?.toLowerCase().includes(q);
     });
@@ -135,7 +160,7 @@ export default function Sidebar({
           </div>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center">
           <Button
             variant="ghost"
             size="icon"
@@ -145,19 +170,11 @@ export default function Sidebar({
             className="h-8 w-8 rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:text-[#AAB4C2] dark:hover:bg-[#1D2632] dark:hover:text-[#F7F9FC]"
             aria-label="Toggle theme"
           >
-            {mounted && resolvedTheme === "dark" ? (
+            {resolvedTheme === "dark" ? (
               <Sun className="h-4 w-4" />
             ) : (
               <Moon className="h-4 w-4" />
             )}
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-8 w-8 rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:text-[#AAB4C2] dark:hover:bg-[#1D2632] dark:hover:text-[#F7F9FC]"
-            aria-label="Settings"
-          >
-            <Settings className="h-4 w-4" />
           </Button>
         </div>
       </div>
@@ -205,7 +222,16 @@ export default function Sidebar({
                 <Input
                   placeholder="Search name or email…"
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    if (searchMutation.isError) {
+                      searchMutation.reset();
+                    }
+                  }}
+                  aria-invalid={searchMutation.isError}
+                  aria-describedby={
+                    searchMutation.isError ? "user-search-error" : undefined
+                  }
                   className="h-10 rounded-xl pl-9 dark:border-[#2B3643] dark:bg-[#1D2632] dark:text-[#F7F9FC] dark:placeholder:text-[#667085]"
                 />
               </div>
@@ -213,6 +239,7 @@ export default function Sidebar({
                 type="submit"
                 size="icon"
                 disabled={searchMutation.isPending}
+                aria-label="Search users"
                 className="h-10 w-10 rounded-xl bg-gradient-to-br from-[#2EE6D6] to-[#0EA5A2] text-[#062421] hover:from-[#6EF5E6] hover:to-[#2EE6D6]"
               >
                 {searchMutation.isPending ? (
@@ -223,6 +250,30 @@ export default function Sidebar({
               </Button>
             </form>
 
+            {searchMutation.isError && (
+              <div id="user-search-error">
+                <AsyncError
+                  title="User search failed"
+                  error={searchMutation.error}
+                  fallbackMessage="Check your connection and retry the search."
+                  onRetry={retrySearch}
+                  isRetrying={searchMutation.isPending}
+                  compact
+                />
+              </div>
+            )}
+
+            {createChatMutation.isError && (
+              <AsyncError
+                title="Conversation could not be opened"
+                error={createChatMutation.error}
+                fallbackMessage="The user was found, but the conversation could not be created."
+                onRetry={retryCreateChat}
+                isRetrying={createChatMutation.isPending}
+                compact
+              />
+            )}
+
             <ScrollArea className="h-[320px] w-full rounded-xl border p-2 dark:border-[#2B3643]">
               {searchMutation.isPending && (
                 <div className="flex flex-col items-center justify-center gap-2 py-10 text-sm text-zinc-500 dark:text-[#AAB4C2]">
@@ -230,23 +281,28 @@ export default function Sidebar({
                   Searching users…
                 </div>
               )}
-              {!searchMutation.isPending && searchResults.length === 0 && (
+              {!searchMutation.isPending &&
+                !searchMutation.isError &&
+                searchResults.length === 0 && (
                 <div className="flex flex-col items-center justify-center gap-1 py-10 text-center text-xs text-zinc-500 dark:text-[#667085]">
                   <Search className="mb-1 h-5 w-5 opacity-40" />
                   Type a name or email and press search
                 </div>
-              )}
+                )}
               <div className="space-y-1">
                 {searchResults.map((searchUser) => (
                   <button
                     key={searchUser._id}
                     type="button"
                     onClick={() => createChatMutation.mutate(searchUser._id)}
+                    disabled={createChatMutation.isPending}
+                    aria-label={`Start a conversation with ${searchUser.name}`}
                     className="group flex w-full cursor-pointer items-center gap-3 rounded-xl p-2.5 text-left transition-all hover:bg-zinc-100 dark:hover:bg-[#1D2632]"
                   >
                     <Avatar className="h-10 w-10 ring-2 ring-transparent transition-all group-hover:ring-[#2EE6D6]/30">
-                      <AvatarImage
-                        src={`https://api.dicebear.com/7.x/initials/svg?seed=${searchUser.name}`}
+                      <ProfileAvatarImage
+                        name={searchUser.name}
+                        pic={searchUser.pic}
                       />
                       <AvatarFallback className="bg-gradient-to-br from-[#2EE6D6]/30 to-[#0EA5A2]/30 text-xs font-semibold text-teal-900 dark:text-[#9BF9F0]">
                         {searchUser.name.charAt(0)}
@@ -283,6 +339,19 @@ export default function Sidebar({
 
       {/* ── CONVERSATION LIST ─────────────────────────── */}
       <ScrollArea className="relative z-10 flex-1 px-2 pb-4">
+        {isChatsError && (
+          <div className="px-3 pt-2">
+            <AsyncError
+              title="Conversations could not be loaded"
+              error={chatsError}
+              fallbackMessage="Check your connection and retry loading your conversations."
+              onRetry={() => void refetchChats()}
+              isRetrying={isFetchingChats}
+              compact
+            />
+          </div>
+        )}
+
         {isLoading && (
           <div className="space-y-2 px-3 pt-2">
             {[0, 1, 2, 3, 4].map((i) => (
@@ -301,7 +370,7 @@ export default function Sidebar({
           </div>
         )}
 
-        {!isLoading && filteredChats.length === 0 && (
+        {!isLoading && !isChatsError && filteredChats.length === 0 && (
           <div className="flex flex-col items-center justify-center gap-3 px-6 pt-14 text-center">
             <div className="relative flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-[#2EE6D6]/15 to-[#0EA5A2]/10 ring-1 ring-[#2EE6D6]/20">
               <MessageSquarePlus className="h-6 w-6 text-[#2EE6D6]" />
@@ -320,6 +389,9 @@ export default function Sidebar({
 
         <div className="space-y-1">
           {filteredChats.map((chat: ChatData) => {
+            const displayUser = chat.isGroupChat
+              ? undefined
+              : chat.users.find((chatUser) => chatUser._id !== user._id);
             const displayName = chat.isGroupChat
               ? chat.chatName
               : getChatName(user, chat.users);
@@ -347,17 +419,14 @@ export default function Sidebar({
 
                 <div className="relative shrink-0">
                   <Avatar className="h-11 w-11 ring-2 ring-transparent transition-all group-hover:ring-[#2EE6D6]/25">
-                    <AvatarImage
-                      src={`https://api.dicebear.com/7.x/initials/svg?seed=${displayName}`}
+                    <ProfileAvatarImage
+                      name={displayName}
+                      pic={displayUser?.pic}
                     />
                     <AvatarFallback className="bg-gradient-to-br from-[#2EE6D6]/25 to-[#0EA5A2]/25 text-sm font-semibold text-teal-900 dark:text-[#9BF9F0]">
                       {displayName?.charAt(0)}
                     </AvatarFallback>
                   </Avatar>
-                  {/* Online dot (decorative) */}
-                  <span className="absolute -right-0.5 -bottom-0.5 flex h-3 w-3 items-center justify-center rounded-full bg-white dark:bg-[#0B0F14]">
-                    <span className="h-2 w-2 rounded-full bg-[#2EE6D6] shadow-[0_0_8px_#2EE6D6]" />
-                  </span>
                 </div>
 
                 <div className="min-w-0 flex-1">
@@ -373,7 +442,7 @@ export default function Sidebar({
                     </span>
                     {latest && (
                       <span className="shrink-0 text-[10px] font-medium tabular-nums text-zinc-400 dark:text-[#667085]">
-                        {formatShortTime((latest as any).createdAt)}
+                        {formatShortTime(latest.createdAt)}
                       </span>
                     )}
                   </div>
@@ -404,33 +473,22 @@ export default function Sidebar({
 
       {/* ── FOOTER (current user) ─────────────────────── */}
       <div className="relative z-10 mx-3 mb-3 flex items-center gap-3 rounded-2xl border border-zinc-200/70 bg-white/60 p-2.5 backdrop-blur-md dark:border-[#2B3643]/60 dark:bg-[#141A22]/60">
-        <div className="relative">
+        <div>
           <Avatar className="h-9 w-9 ring-2 ring-[#2EE6D6]/30">
-            <AvatarImage
-              src={`https://api.dicebear.com/7.x/initials/svg?seed=${user.name}`}
-            />
+            <ProfileAvatarImage name={user.name} pic={user.pic} />
             <AvatarFallback className="bg-gradient-to-br from-[#2EE6D6]/40 to-[#0EA5A2]/40 text-xs font-semibold text-teal-900 dark:text-[#9BF9F0]">
               {user.name?.charAt(0)}
             </AvatarFallback>
           </Avatar>
-          <span className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full bg-[#2EE6D6] ring-2 ring-white dark:ring-[#141A22]" />
         </div>
         <div className="min-w-0 flex-1 leading-tight">
           <p className="truncate text-sm font-semibold text-zinc-900 dark:text-[#F7F9FC]">
             {user.name}
           </p>
           <p className="truncate text-[11px] text-zinc-500 dark:text-[#AAB4C2]">
-            Active now
+            {user.email}
           </p>
         </div>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-8 w-8 rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:text-[#AAB4C2] dark:hover:bg-[#1D2632] dark:hover:text-[#F7F9FC]"
-          aria-label="Preferences"
-        >
-          <Settings className="h-4 w-4" />
-        </Button>
       </div>
     </aside>
   );

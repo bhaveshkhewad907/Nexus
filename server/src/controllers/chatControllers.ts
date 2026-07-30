@@ -1,7 +1,35 @@
 import { Response } from "express";
 import { AuthRequest } from "../middlewares/authMiddleware";
-import { Chat } from "../models/chatModel";
+import { Chat, IChat } from "../models/chatModel";
 import { User } from "../models/userModel";
+
+export const buildDirectChatKey = (
+  firstUserId: string,
+  secondUserId: string,
+): string =>
+  [firstUserId, secondUserId]
+    .map((userId) => userId.toLowerCase())
+    .sort()
+    .join(":");
+
+const isDuplicateKeyError = (error: unknown): error is { code: number } =>
+  typeof error === "object" &&
+  error !== null &&
+  "code" in error &&
+  (error as { code?: unknown }).code === 11000;
+
+const populateDirectChat = async (chat: IChat): Promise<IChat> => {
+  await chat.populate("users", "-password");
+  await chat.populate({
+    path: "latestMessage",
+    populate: {
+      path: "sender",
+      select: "name pic email",
+    },
+  });
+
+  return chat;
+};
 
 // @route   POST /api/chat
 // @desc    Access or create a 1-on-1 chat
@@ -11,48 +39,87 @@ export const accessChat = async (
 ): Promise<void> => {
   const { userId } = req.body;
 
-  if (!userId) {
+  if (!req.user) {
+    res.status(401).json({ message: "Not authorized" });
+    return;
+  }
+
+  if (typeof userId !== "string" || !userId) {
     res.status(400).json({ message: "UserId param not sent with request" });
     return;
   }
 
-  let isChat = await Chat.find({
-    isGroupChat: false,
-    $and: [
-      { users: { $elemMatch: { $eq: req.user?._id } } },
-      { users: { $elemMatch: { $eq: userId } } },
-    ],
-  })
-    .populate("users", "-password")
-    .populate({
-      path: "latestMessage",
-      populate: {
-        path: "sender",
-        select: "name pic email",
-      },
-    });
+  const currentUserId = req.user._id.toString();
+  const targetUserId = userId.toLowerCase();
 
-  if (isChat.length > 0) {
-    res.send(isChat[0]);
-  } else {
-    // 2. If it doesn't exist, create a new one
-    var chatData = {
-      chatName: "sender", // Name doesn't matter for 1-on-1
-      isGroupChat: false,
-      users: [req.user?._id, userId],
-    };
+  if (currentUserId === targetUserId) {
+    res.status(400).json({ message: "Cannot create a chat with yourself" });
+    return;
+  }
+
+  const targetUserExists = await User.exists({ _id: targetUserId });
+
+  if (!targetUserExists) {
+    res.status(404).json({ message: "Target user not found" });
+    return;
+  }
+
+  const directChatKey = buildDirectChatKey(currentUserId, targetUserId);
+  const memberIds = directChatKey.split(":");
+  const directChatFilter = {
+    $or: [
+      { directChatKey },
+      {
+        isGroupChat: false,
+        directChatKey: { $exists: false },
+        users: { $all: memberIds, $size: 2 },
+      },
+    ],
+  };
+
+  try {
+    let chat;
 
     try {
-      const createdChat = await Chat.create(chatData);
-      const fullChat = await Chat.findOne({ _id: createdChat._id }).populate(
-        "users",
-        "-password",
+      chat = await Chat.findOneAndUpdate(
+        directChatFilter,
+        {
+          $set: { directChatKey },
+          $setOnInsert: {
+            chatName: "sender",
+            isGroupChat: false,
+            users: memberIds,
+          },
+        },
+        {
+          new: true,
+          upsert: true,
+          runValidators: true,
+          setDefaultsOnInsert: true,
+        },
       );
-      res.status(200).json(fullChat);
-    } catch (error: any) {
-      res.status(400);
-      throw new Error(error.message);
+    } catch (error) {
+      if (!isDuplicateKeyError(error)) {
+        throw error;
+      }
+
+      // Another request inserted the same pair after this request began.
+      // The unique index selected the winner, so return that canonical chat.
+      chat = await Chat.findOne({ directChatKey });
     }
+
+    if (!chat) {
+      res.status(500).json({ message: "Unable to access direct chat" });
+      return;
+    }
+
+    const populatedChat = await populateDirectChat(chat);
+    res.status(200).json(populatedChat);
+  } catch (error: any) {
+    res.status(500).json({
+      message: "Unable to access direct chat",
+      error: error.message,
+    });
   }
 };
 
@@ -63,8 +130,8 @@ export const fetchChats = async (
   res: Response,
 ): Promise<void> => {
   try {
-    let results = await Chat.find({
-      users: { $elemMatch: { $eq: req.user?._id } },
+    const results = await Chat.find({
+      users: req.user?._id,
     })
       .populate("users", "-password")
       .populate("groupAdmin", "-password")
@@ -90,27 +157,27 @@ export const createGroupChat = async (
   req: AuthRequest,
   res: Response,
 ): Promise<void> => {
-  if (!req.body.users || !req.body.name) {
-    res.status(400).send({ message: "Please fill all the fields" });
-    return;
-  }
-
-  // The frontend will send the users array as a JSON string
-  var users = JSON.parse(req.body.users);
-
-  if (users.length < 2) {
-    res
-      .status(400)
-      .send({ message: "More than 2 users are required to form a group chat" });
-    return;
-  }
-
   if (!req.user) {
     res.status(401).send({ message: "Not authorized" });
     return;
   }
+
+  // Request validation has already normalized either an array or the legacy
+  // JSON-string payload into a unique string array.
+  const creatorId = req.user._id.toString();
+  const users = (req.body.users as string[]).filter(
+    (userId) => userId !== creatorId,
+  );
+
+  if (users.length < 2) {
+    res
+      .status(400)
+      .send({ message: "At least two other users are required" });
+    return;
+  }
+
   // Add the currently logged-in user (the creator) to the group
-  users.push(req.user._id);
+  users.push(creatorId);
 
   try {
     const groupChat = await Chat.create({

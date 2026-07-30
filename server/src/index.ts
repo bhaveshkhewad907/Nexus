@@ -1,23 +1,54 @@
 import express, { Application } from "express";
 import { createServer } from "http";
-import { Server, Socket } from "socket.io";
+import { Server } from "socket.io";
 import mongoose from "mongoose";
 import cors from "cors";
 import dotenv from "dotenv";
+import helmet from "helmet";
 
 // Route Imports
 import userRoutes from "./routes/userRoutes";
 import chatRoutes from "./routes/chatRoutes";
 import messageRoutes from "./routes/messageRoutes";
+import { Chat } from "./models/chatModel";
+import { Message } from "./models/messageModel";
+import { getHealth } from "./controllers/healthController";
 
 // Middleware Imports
 import { errorHandler, notFound } from "./middlewares/errorMiddleware";
+import {
+  apiRateLimiter,
+  authRateLimiter,
+} from "./middlewares/rateLimiters";
+import { createGracefulShutdown } from "./operations/gracefulShutdown";
+import {
+  createSocketAuthenticator,
+  registerSocketHandlers,
+} from "./socket/socketSecurity";
 
 // Initialize environment variables
 dotenv.config();
 
 const app: Application = express();
 const httpServer = createServer(app);
+const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:3000";
+const JWT_SECRET = process.env.JWT_SECRET;
+const TRUST_PROXY = process.env.TRUST_PROXY;
+
+if (TRUST_PROXY) {
+  const numericTrustProxy = Number(TRUST_PROXY);
+  app.set(
+    "trust proxy",
+    Number.isInteger(numericTrustProxy) ? numericTrustProxy : TRUST_PROXY,
+  );
+}
+
+if (!JWT_SECRET) {
+  console.error(
+    "FATAL ERROR: JWT_SECRET is not defined in environment variables.",
+  );
+  process.exit(1);
+}
 
 /**
  * ==========================================
@@ -25,13 +56,24 @@ const httpServer = createServer(app);
  * ==========================================
  */
 
+app.use(helmet());
+
 // In production, restrict CORS to the exact frontend domain (e.g., process.env.CLIENT_URL)
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    origin: CLIENT_URL,
     credentials: true,
   }),
 );
+
+// Public liveness endpoint for load balancers and deployment monitors.
+app.get("/health", getHealth);
+
+// Authentication attempts consume both the strict auth budget and the global
+// API budget. Health checks remain outside rate limiting.
+app.use("/api/user/register", authRateLimiter);
+app.use("/api/user/login", authRateLimiter);
+app.use("/api", apiRateLimiter);
 
 // Parse incoming JSON payloads
 app.use(express.json());
@@ -53,57 +95,35 @@ app.use("/api/message", messageRoutes);
 const io = new Server(httpServer, {
   pingTimeout: 60000, // Closes idle connections after 60s to prevent memory leaks
   cors: {
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    origin: CLIENT_URL,
     credentials: true,
   },
 });
 
-io.on("connection", (socket: Socket) => {
-  console.log(`⚡ [Socket] Client connected: ${socket.id}`);
+io.use(createSocketAuthenticator(JWT_SECRET));
+io.on("connection", registerSocketHandlers);
 
-  // 1. User Initialization
-  // Creates a dedicated, private room for the logged-in user to receive targeted notifications
-  socket.on("setup", (userData) => {
-    if (!userData?._id) return;
-    socket.join(userData._id);
-    socket.emit("connected");
-    console.log(`[Socket] User ${userData._id} initialized`);
-  });
+const closeTraffic = (): Promise<void> =>
+  new Promise((resolve, reject) => {
+    void io.close((error) => {
+      const errorCode = (error as NodeJS.ErrnoException | undefined)?.code;
 
-  // 2. Chat Room Subscription
-  // Joins the specific chat room when a user opens a conversation UI
-  socket.on("join chat", (room: string) => {
-    socket.join(room);
-    console.log(`[Socket] User joined room: ${room}`);
-  });
+      if (error && errorCode !== "ERR_SERVER_NOT_RUNNING") {
+        reject(error);
+        return;
+      }
 
-  // 3. Message Broadcasting
-  // Receives a new message and selectively broadcasts it to the recipients
-  socket.on("new message", (newMessageReceived) => {
-    const chat = newMessageReceived.chat;
-
-    // Defensive check: Ensure the chat document is populated with users
-    if (!chat?.users) {
-      console.error(
-        "[Socket Error] chat.users not defined on message emission",
-      );
-      return;
-    }
-
-    // Broadcast to all users in the chat EXCEPT the sender
-    chat.users.forEach((user: any) => {
-      if (user._id === newMessageReceived.sender._id) return;
-
-      // Emit precisely to the target user's private room
-      socket.in(user._id).emit("message received", newMessageReceived);
+      resolve();
     });
   });
 
-  // 4. Teardown
-  socket.on("disconnect", () => {
-    console.log(`🔌 [Socket] Client disconnected: ${socket.id}`);
-  });
+const shutdown = createGracefulShutdown({
+  closeTraffic,
+  disconnectDatabase: () => mongoose.disconnect(),
 });
+
+process.once("SIGINT", () => void shutdown("SIGINT"));
+process.once("SIGTERM", () => void shutdown("SIGTERM"));
 
 /**
  * ==========================================
@@ -132,8 +152,12 @@ if (!process.env.MONGO_URI) {
 // Initialize Database before opening the HTTP port
 mongoose
   .connect(process.env.MONGO_URI)
-  .then(() => {
+  .then(async () => {
     console.log("✅ MongoDB Connection Established");
+
+    // Do not accept traffic until the unique direct-chat key and query indexes
+    // exist. createIndexes() is idempotent and does not drop unrelated indexes.
+    await Promise.all([Chat.createIndexes(), Message.createIndexes()]);
 
     httpServer.listen(PORT, () => {
       console.log(
@@ -142,6 +166,6 @@ mongoose
     });
   })
   .catch((error) => {
-    console.error("❌ MongoDB Connection Failed:", error.message);
+    console.error("❌ Server Startup Failed:", error.message);
     process.exit(1); // Kill the container/process if the database is unreachable
   });
