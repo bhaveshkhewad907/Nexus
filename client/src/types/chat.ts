@@ -5,8 +5,11 @@ export interface UserProfile {
   pic: string;
 }
 
-export interface AuthenticatedUser extends UserProfile {
-  token: string;
+export type AuthenticatedUser = UserProfile;
+
+export interface AuthResponse {
+  user: AuthenticatedUser;
+  csrfToken: string;
 }
 
 export interface ChatData {
@@ -14,6 +17,9 @@ export interface ChatData {
   chatName: string;
   isGroupChat: boolean;
   users: UserProfile[];
+  memberships?: GroupMembership[];
+  unreadCount?: number;
+  receipt?: { seen?: boolean; aggregateReadCount?: number };
   latestMessage?: {
     _id?: string;
     content: string;
@@ -22,11 +28,35 @@ export interface ChatData {
   };
 }
 
+export interface ReadStateUpdate {
+  chatId: string;
+  messageId: string;
+  readerId?: string;
+  aggregateReadCount?: number;
+}
+
+export type GroupRole = "owner" | "admin" | "member";
+export interface GroupMembership {
+  user: UserProfile;
+  role: GroupRole;
+  joinedAt: string;
+}
+
 export interface MessageData {
   _id: string;
   content: string;
   sender: UserProfile;
   createdAt: string;
+  attachments?: AttachmentData[];
+}
+
+export type AttachmentState = "initiated" | "uploaded" | "scanning" | "ready" | "rejected" | "expired" | "failed" | "cancelled";
+export interface AttachmentData {
+  _id: string;
+  fileName: string;
+  contentType: string;
+  size: number;
+  state: AttachmentState;
 }
 
 export interface SentMessageData extends MessageData {
@@ -38,7 +68,11 @@ export interface SentMessageData extends MessageData {
 
 export interface PaginatedMessages {
   messages: MessageData[];
-  currentPage: number;
-  totalPages: number;
   hasMore: boolean;
+  nextCursor: string | null;
 }
+
+export type NotificationKind = "direct_message"|"group_message"|"group_created"|"members_added"|"member_removed"|"member_left"|"ownership_transferred"|"role_changed"|"renamed";
+export interface NotificationData { _id:string; type:NotificationKind; actor?:Pick<UserProfile,"_id"|"name"|"pic">; chat:{_id:string;chatName:string;isGroupChat:boolean}; readAt?:string; createdAt:string }
+export interface NotificationPage { notifications:NotificationData[];hasMore:boolean;nextCursor:string|null }
+export interface NotificationPreferences { pushEnabled:boolean;directMessages:boolean;groupMessages:boolean;pushSupported:boolean;vapidPublicKey:string|null }

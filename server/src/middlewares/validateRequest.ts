@@ -1,5 +1,6 @@
 import { NextFunction, Request, Response } from "express";
 import { ZodType } from "zod";
+import { sendApiError } from "../lib/apiError";
 
 type RequestLocation = "body" | "params" | "query";
 
@@ -43,10 +44,13 @@ export const validateRequest =
     }
 
     if (validationIssues.length > 0) {
-      res.status(400).json({
-        message: "Request validation failed",
-        errors: validationIssues,
-      });
+      sendApiError(
+        res,
+        400,
+        "VALIDATION_FAILED",
+        "Request validation failed",
+        validationIssues,
+      );
       return;
     }
 

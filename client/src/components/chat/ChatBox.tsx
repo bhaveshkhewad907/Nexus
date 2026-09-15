@@ -1,9 +1,10 @@
 "use client";
 
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import {
   useInfiniteQuery,
   useMutation,
+  useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
 import { io, type Socket } from "socket.io-client";
@@ -11,11 +12,16 @@ import {
   fetchMessages,
   MESSAGE_PAGE_SIZE,
   sendMessage,
+  getCurrentUser,
+  markChatRead,
+  SESSION_EXPIRED_EVENT,
+  getAttachmentDownload,
 } from "@/lib/api";
 import type {
   AuthenticatedUser,
   ChatData,
   MessageData,
+  ReadStateUpdate,
 } from "@/types/chat";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,16 +33,30 @@ import FloatingReactions, {
   type FloatingReactionsHandle,
 } from "@/components/chat/FloatingReactions";
 import ProfileAvatarImage from "@/components/chat/ProfileAvatarImage";
+import { GroupSettingsDialog } from "@/components/chat/GroupDialogs";
+import AttachmentComposer from "@/components/chat/AttachmentComposer";
 import {
   Send,
   Loader2,
   ArrowLeft,
   Sparkles,
   MessageCircle,
+  FileText,
+  ImageIcon,
 } from "lucide-react";
 
+declare global {
+  interface Window {
+    __nexusTestSocket?: Socket;
+  }
+}
+
 const SOCKET_URL = process.env.NEXT_PUBLIC_SOCKET_URL;
-let socket: Socket | null = null;
+const SOCKET_ACK_TIMEOUT_MS = 5_000;
+
+type SocketAck =
+  | { ok: true; requestId: string }
+  | { ok: false; error: { code: string; message: string; requestId: string } };
 
 /**
  * ChatBox — Premium redesign
@@ -59,10 +79,38 @@ export default function ChatBox({
   setSelectedChat: (chat: ChatData | null) => void;
 }) {
   const queryClient = useQueryClient();
+  const { data: onlineUserIds = [] } = useQuery<string[]>({ queryKey: ["presence"], queryFn: async () => [], initialData: [], enabled: false });
   const [newMessage, setNewMessage] = useState("");
+  const [readyAttachmentIds, setReadyAttachmentIds] = useState<string[]>([]);
+  const [attachmentsBlocked, setAttachmentsBlocked] = useState(false);
+  const [attachmentResetSignal, setAttachmentResetSignal] = useState(0);
+  const [downloadError, setDownloadError] = useState("");
+  const handleAttachmentChange = useCallback((ids: string[], blocked: boolean) => { setReadyAttachmentIds(ids); setAttachmentsBlocked(blocked); }, []);
+  const openAttachment = async (attachmentId: string): Promise<void> => {
+    setDownloadError("");
+    try { const { url } = await getAttachmentDownload(attachmentId); window.open(url, "_blank", "noopener,noreferrer"); }
+    catch { setDownloadError("The attachment could not be opened. Check your connection and try again."); }
+  };
   const [socketConnected, setSocketConnected] = useState(false);
+  const [activeSocket, setActiveSocket] = useState<Socket | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const floatingReactionsRef = useRef<FloatingReactionsHandle | null>(null);
+  const [typingUserIds, setTypingUserIds] = useState<string[]>([]);
+  const typingExpiryTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const typingStopTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingStartAt = useRef(0);
+  const typingChatId = useRef<string | null>(null);
+  const lastMarkedRead = useRef("");
+  const composerValueRef = useRef("");
+  const selectedChatRef = useRef<ChatData | null>(null);
+
+  useEffect(() => {
+    composerValueRef.current = newMessage;
+  }, [newMessage]);
+
+  useEffect(() => {
+    selectedChatRef.current = selectedChat;
+  }, [selectedChat]);
 
   // --- 1. SOCKET SETUP & CONNECTION ---
   useEffect(() => {
@@ -74,42 +122,78 @@ export default function ChatBox({
     }
 
     const activeSocket = io(SOCKET_URL, {
-      auth: {
-        token: user.token,
-      },
+      withCredentials: true,
+      transports: ["websocket"],
     });
-    socket = activeSocket;
-    activeSocket.on("connected", () => setSocketConnected(true));
-    activeSocket.on("disconnect", () => setSocketConnected(false));
-    activeSocket.on("connect_error", (error) => {
+    activeSocket.on("presence:snapshot", ({ onlineUserIds }: { onlineUserIds: string[] }) => queryClient.setQueryData(["presence"], onlineUserIds));
+    activeSocket.on("presence:update", ({ userId, online }: { userId: string; online: boolean }) => queryClient.setQueryData<string[]>(["presence"], (old = []) => online ? [...new Set([...old, userId])] : old.filter((id) => id !== userId)));
+    activeSocket.on("notification:new", () => { void queryClient.invalidateQueries({ queryKey: ["notifications"] }); });
+    if (process.env.NODE_ENV === "development") {
+      window.__nexusTestSocket = activeSocket;
+    }
+    activeSocket.on("connected", () => {
+      setActiveSocket(activeSocket);
+      setSocketConnected(true);
+      if (composerValueRef.current.trim() && selectedChatRef.current) {
+        activeSocket.emit("typing:start", selectedChatRef.current._id);
+        typingChatId.current = selectedChatRef.current._id;
+        lastTypingStartAt.current = Date.now();
+      }
+    });
+    activeSocket.on("disconnect", () => {
       setSocketConnected(false);
-      console.error("[Socket] Connection failed:", error.message);
+      setActiveSocket(null);
+      queryClient.setQueryData(["presence"], []);
+    });
+    activeSocket.on("connect_error", async (error) => {
+      setSocketConnected(false);
+      if (error.message === "SESSION_REQUIRED" || error.message === "SESSION_INVALID") {
+        try {
+          await getCurrentUser();
+          activeSocket.connect();
+        } catch {
+          window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+        }
+      }
     });
 
     return () => {
       activeSocket.disconnect();
-      if (socket === activeSocket) socket = null;
+      if (window.__nexusTestSocket === activeSocket) {
+        delete window.__nexusTestSocket;
+      }
     };
-  }, [user]);
+  }, [queryClient, user]);
 
   // --- 2. JOIN CHAT ROOM ---
   useEffect(() => {
-    if (!selectedChat || !socket) return;
-    socket.emit("join chat", selectedChat._id);
+    if (!selectedChat || !activeSocket || !socketConnected) return;
+    activeSocket.timeout(SOCKET_ACK_TIMEOUT_MS).emit(
+      "join chat",
+      selectedChat._id,
+      (timeoutError: Error | null, result?: SocketAck) => {
+        if (timeoutError || !result?.ok) {
+          console.error("[Socket] Chat room join failed");
+        }
+      },
+    );
+    activeSocket.emit("presence:refresh");
     // Autofocus composer when a new chat is opened
     inputRef.current?.focus();
-  }, [selectedChat]);
+    return () => {
+      activeSocket.timeout(SOCKET_ACK_TIMEOUT_MS).emit("leave chat", selectedChat._id, () => undefined);
+    };
+  }, [activeSocket, selectedChat, socketConnected]);
 
   // --- 3. LISTEN FOR INCOMING MESSAGES ---
   useEffect(() => {
-    if (!socket) return;
+    if (!activeSocket) return;
 
-    const activeSocket = socket;
     const handleMessageReceived = (newMessageReceived: {
-      chat: { _id: string };
+      chatId: string;
     }) => {
-      queryClient.invalidateQueries({ queryKey: ["chats", user.token] });
-      if (selectedChat && selectedChat._id === newMessageReceived.chat._id) {
+      queryClient.invalidateQueries({ queryKey: ["chats"] });
+      if (selectedChat && selectedChat._id === newMessageReceived.chatId) {
         queryClient.invalidateQueries({
           queryKey: ["messages", selectedChat._id],
         });
@@ -121,7 +205,54 @@ export default function ChatBox({
     return () => {
       activeSocket.off("message received", handleMessageReceived);
     };
-  }, [selectedChat, queryClient, user.token]);
+  }, [activeSocket, selectedChat, queryClient]);
+
+  useEffect(() => {
+    if (!activeSocket) return;
+    const changed = ({ chat }: { chat: ChatData }) => {
+      activeSocket.emit("presence:refresh");
+      queryClient.setQueryData<ChatData[]>(["chats"], (old = []) => [chat, ...old.filter((item) => item._id !== chat._id)]);
+      queryClient.setQueryData(["group", chat._id], chat);
+      if (selectedChat?._id === chat._id) {
+        setTypingUserIds((old) => old.filter((id) => chat.users.some((member) => member._id === id)));
+        setSelectedChat(chat);
+      }
+    };
+    const removed = async ({ chatId }: { chatId: string }) => {
+      await queryClient.cancelQueries({ queryKey: ["chats"] });
+      queryClient.setQueryData<ChatData[]>(["chats"], (old = []) => old.filter((item) => item._id !== chatId));
+      queryClient.removeQueries({ queryKey: ["group", chatId] });
+      queryClient.removeQueries({ queryKey: ["messages", chatId] });
+      if (selectedChat?._id === chatId) setSelectedChat(null);
+      setTypingUserIds([]);
+    };
+    activeSocket.on("group changed", changed); activeSocket.on("group removed", removed);
+    return () => { activeSocket.off("group changed", changed); activeSocket.off("group removed", removed); };
+  }, [activeSocket, queryClient, selectedChat, setSelectedChat]);
+
+  useEffect(() => {
+    if (!activeSocket) return;
+    const typing = ({ chatId, userId, typing, expiresAt }: { chatId: string; userId: string; typing: boolean; expiresAt: number | null }) => {
+      if (chatId !== selectedChat?._id || userId === user._id) return;
+      const prior = typingExpiryTimers.current.get(userId); if (prior) clearTimeout(prior);
+      setTypingUserIds((old) => typing ? [...new Set([...old, userId])] : old.filter((id) => id !== userId));
+      if (typing && expiresAt) {
+        const timer = setTimeout(() => setTypingUserIds((old) => old.filter((id) => id !== userId)), Math.max(0, expiresAt - Date.now()) + 250);
+        typingExpiryTimers.current.set(userId, timer);
+      } else typingExpiryTimers.current.delete(userId);
+    };
+    const read = (update: ReadStateUpdate) => {
+      queryClient.setQueryData<ChatData[]>(["chats"], (old = []) => old.map((chat) => {
+        if (chat._id !== update.chatId || chat.latestMessage?.sender?._id !== user._id) return chat;
+        return { ...chat, receipt: update.aggregateReadCount === undefined ? { seen: true } : { aggregateReadCount: update.aggregateReadCount } };
+      }));
+      if (selectedChat?._id === update.chatId && selectedChat.latestMessage?.sender?._id === user._id) {
+        setSelectedChat({ ...selectedChat, receipt: update.aggregateReadCount === undefined ? { seen: true } : { aggregateReadCount: update.aggregateReadCount } });
+      }
+    };
+    activeSocket.on("typing:update", typing); activeSocket.on("read-state:update", read);
+    return () => { activeSocket.off("typing:update", typing); activeSocket.off("read-state:update", read); };
+  }, [activeSocket, queryClient, selectedChat, setSelectedChat, user._id]);
 
   // --- 4. FETCH MESSAGES ---
   const {
@@ -140,13 +271,12 @@ export default function ChatBox({
     queryFn: ({ pageParam }) =>
       fetchMessages(
         selectedChat!._id,
-        user.token,
         pageParam,
         MESSAGE_PAGE_SIZE,
       ),
-    initialPageParam: 1,
+    initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) =>
-      lastPage.hasMore ? lastPage.currentPage + 1 : undefined,
+      lastPage.hasMore ? (lastPage.nextCursor ?? undefined) : undefined,
     enabled: !!selectedChat,
   });
 
@@ -161,38 +291,126 @@ export default function ChatBox({
 
     return Array.from(uniqueMessages.values());
   }, [data]);
+  const newestMessage = useMemo(() => [...messages].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0], [messages]);
   const lastLoadedPage = data?.pages[data.pages.length - 1];
 
   // Grouped view of messages (hook must run every render — call before any early return)
   const grouped = useMemoGrouped(messages);
+
+  useEffect(() => {
+    const newest = data?.pages[0]?.messages[0];
+    if (!selectedChat || !newest || typeof document === "undefined") return;
+    const markVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      const key = `${selectedChat._id}:${newest._id}`; if (lastMarkedRead.current === key) return;
+      lastMarkedRead.current = key;
+      void markChatRead(selectedChat._id, newest._id).then(() => {
+        queryClient.setQueryData<ChatData[]>(["chats"], (old = []) => old.map((chat) => chat._id === selectedChat._id ? { ...chat, unreadCount: 0 } : chat));
+      }).catch(() => { lastMarkedRead.current = ""; });
+    };
+    markVisible(); document.addEventListener("visibilitychange", markVisible); window.addEventListener("focus", markVisible);
+    return () => { document.removeEventListener("visibilitychange", markVisible); window.removeEventListener("focus", markVisible); };
+  }, [data, queryClient, selectedChat]);
 
   // --- 5. SEND MESSAGE & BROADCAST TO SOCKET ---
   const sendMessageMutation = useMutation({
     mutationFn: ({
       content,
       chatId,
+      clientMessageId,
+      attachments,
     }: {
       content: string;
       chatId: string;
-    }) => sendMessage(content, chatId, user.token),
+      clientMessageId: string;
+      attachments: string[];
+    }) => sendMessage(content, chatId, clientMessageId, attachments),
     onSuccess: (data, variables) => {
+      const latestMessage = {
+        _id: data._id,
+        content: data.content,
+        sender: { _id: data.sender._id, name: data.sender.name },
+        createdAt: data.createdAt,
+      };
       if (selectedChat?._id === variables.chatId) {
         setNewMessage("");
+        setAttachmentResetSignal((value) => value + 1);
+        setSelectedChat({
+          ...selectedChat,
+          latestMessage,
+          receipt: selectedChat.isGroupChat
+            ? { aggregateReadCount: 0 }
+            : { seen: false },
+        });
       }
-      socket?.emit("new message", data);
+      queryClient.setQueryData<ChatData[]>(["chats"], (old = []) =>
+        old.map((chat) =>
+          chat._id === variables.chatId
+            ? {
+                ...chat,
+                latestMessage,
+                receipt: chat.isGroupChat
+                  ? { aggregateReadCount: 0 }
+                  : { seen: false },
+              }
+            : chat,
+        ),
+      );
+      activeSocket?.timeout(SOCKET_ACK_TIMEOUT_MS).emit(
+        "new message",
+        { messageId: data._id, chatId: data.chat._id },
+        (timeoutError: Error | null, result?: SocketAck) => {
+          if (timeoutError || !result?.ok) console.error("[Socket] Message notification was not acknowledged");
+        },
+      );
       queryClient.invalidateQueries({
         queryKey: ["messages", variables.chatId],
       });
-      queryClient.invalidateQueries({ queryKey: ["chats", user.token] });
+      queryClient.invalidateQueries({ queryKey: ["chats"] });
     },
   });
 
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault();
     const content = newMessage.trim();
-    if (!content || !selectedChat) return;
-    sendMessageMutation.mutate({ content, chatId: selectedChat._id });
+    if ((!content && readyAttachmentIds.length === 0) || !selectedChat || attachmentsBlocked) return;
+    if (activeSocket && typingChatId.current) activeSocket.emit("typing:stop", typingChatId.current);
+    if (typingStopTimer.current) clearTimeout(typingStopTimer.current);
+    typingChatId.current = null;
+    sendMessageMutation.mutate({
+      content,
+      chatId: selectedChat._id,
+      clientMessageId: crypto.randomUUID(),
+      attachments: readyAttachmentIds,
+    });
   };
+
+  const handleComposerChange = (value: string) => {
+    setNewMessage(value);
+    if (!activeSocket || !socketConnected || !selectedChat) return;
+    if (!value.trim()) {
+      if (typingChatId.current) activeSocket.emit("typing:stop", typingChatId.current);
+      typingChatId.current = null; if (typingStopTimer.current) clearTimeout(typingStopTimer.current); return;
+    }
+    if (Date.now() - lastTypingStartAt.current > 3_000 || typingChatId.current !== selectedChat._id) {
+      activeSocket.emit("typing:start", selectedChat._id); lastTypingStartAt.current = Date.now(); typingChatId.current = selectedChat._id;
+    }
+    if (typingStopTimer.current) clearTimeout(typingStopTimer.current);
+    typingStopTimer.current = setTimeout(() => { activeSocket.emit("typing:stop", selectedChat._id); typingChatId.current = null; }, 1_500);
+  };
+
+  useEffect(() => {
+    const timers = typingExpiryTimers.current;
+    const resetTimer = setTimeout(() => setTypingUserIds([]), 0);
+    return () => {
+      clearTimeout(resetTimer);
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      if (typingStopTimer.current) clearTimeout(typingStopTimer.current);
+      if (activeSocket && typingChatId.current) activeSocket.emit("typing:stop", typingChatId.current);
+      typingChatId.current = null;
+    };
+  }, [activeSocket, selectedChat?._id]);
 
   const retrySend = () => {
     const failedMessage = sendMessageMutation.variables;
@@ -209,18 +427,15 @@ export default function ChatBox({
     sendMessageMutation.variables?.chatId === selectedChat?._id;
 
   const handleEmojiBlast = (emoji: EmojiBlastEmoji) => {
-    if (!selectedChat || !socketConnected || !socket) return;
+    if (!selectedChat || !socketConnected || !activeSocket) return;
 
     floatingReactionsRef.current?.trigger(emoji);
-    socket.emit(
+    activeSocket.timeout(SOCKET_ACK_TIMEOUT_MS).emit(
       "emoji_blast",
       { chatId: selectedChat._id, emoji },
-      (result: { ok: boolean; error?: string }) => {
-        if (!result.ok) {
-          console.error(
-            "[Socket] Emoji blast was rejected:",
-            result.error ?? "Unknown error",
-          );
+      (timeoutError: Error | null, result?: SocketAck) => {
+        if (timeoutError || !result?.ok) {
+          console.error("[Socket] Emoji blast was not acknowledged");
         }
       },
     );
@@ -229,37 +444,27 @@ export default function ChatBox({
   // ── Empty state ─────────────────────────────────
   if (!selectedChat) {
     return (
-      <div className="relative hidden h-full flex-1 flex-col items-center justify-center overflow-hidden bg-zinc-50 md:flex dark:bg-[#0B0F14]">
-        {/* Ambient teal blooms */}
-        <div
-          aria-hidden
-          className="pointer-events-none absolute -top-32 left-1/4 h-96 w-96 rounded-full bg-[#2EE6D6]/10 blur-3xl"
-        />
-        <div
-          aria-hidden
-          className="pointer-events-none absolute -bottom-24 right-1/4 h-80 w-80 rounded-full bg-[#0EA5A2]/10 blur-3xl"
-        />
-
+      <div className="relative hidden h-full flex-1 flex-col items-center justify-center overflow-hidden bg-background md:flex">
         <div className="relative z-10 flex max-w-sm flex-col items-center gap-6 px-6 text-center">
           <div className="relative">
-            <div className="flex h-20 w-20 items-center justify-center rounded-3xl bg-gradient-to-br from-[#2EE6D6] to-[#0EA5A2] shadow-2xl shadow-[#2EE6D6]/30 ring-1 ring-white/40 dark:ring-white/10">
+            <div className="flex h-20 w-20 items-center justify-center rounded-3xl border bg-card text-primary shadow-sm">
               <MessageCircle
-                className="h-9 w-9 text-[#062421]"
+                className="h-9 w-9"
                 strokeWidth={2.2}
               />
             </div>
-            <span className="absolute -top-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full bg-white text-[#2EE6D6] shadow-md ring-1 ring-[#2EE6D6]/30 dark:bg-[#141A22]">
+            <span className="absolute -top-1 -right-1 flex h-6 w-6 items-center justify-center rounded-full bg-primary text-primary-foreground ring-4 ring-background">
               <Sparkles className="h-3 w-3" strokeWidth={2.5} />
             </span>
           </div>
 
           <div className="space-y-2">
             <h3 className="text-2xl font-semibold tracking-tight text-zinc-900 dark:text-[#F7F9FC]">
-              Your conversations, refined.
+              Choose a conversation
             </h3>
             <p className="text-sm leading-relaxed text-zinc-500 dark:text-[#AAB4C2]">
-              Select a conversation from the sidebar to begin — or start a new
-              one. Messages update in real time when connected.
+              Pick up where you left off or start a new chat. Your conversation
+              will update here in real time.
             </p>
           </div>
 
@@ -267,7 +472,7 @@ export default function ChatBox({
             {["Realtime", "Responsive", "Fast"].map((t) => (
               <span
                 key={t}
-                className="rounded-full border border-zinc-200/70 bg-white/60 px-3 py-1 text-[11px] font-medium text-zinc-600 backdrop-blur-md dark:border-[#2B3643]/60 dark:bg-[#141A22]/60 dark:text-[#AAB4C2]"
+                className="rounded-full border bg-card px-3 py-1.5 text-xs font-medium text-muted-foreground"
               >
                 {t}
               </span>
@@ -284,21 +489,18 @@ export default function ChatBox({
   const chatName = selectedChat.isGroupChat
     ? selectedChat.chatName
     : (chatPartner?.name ?? "Unknown chat");
+  const typingNames = typingUserIds.map((id) => selectedChat.users.find((participant) => participant._id === id)?.name).filter(Boolean) as string[];
+  const typingText = typingNames.length === 0 ? "" : typingNames.length === 1 ? `${typingNames[0]} is typing…` : typingNames.length === 2 ? `${typingNames[0]} and ${typingNames[1]} are typing…` : `${typingNames[0]} and ${typingNames.length - 1} others are typing…`;
 
   return (
-    <div className="relative flex h-full flex-1 flex-col bg-zinc-50 dark:bg-[#0B0F14]">
-      {/* Ambient background bloom */}
-      <div
-        aria-hidden
-        className="pointer-events-none absolute top-0 right-1/3 h-72 w-72 rounded-full bg-[#2EE6D6]/5 blur-3xl"
-      />
+    <div className="relative flex h-full flex-1 flex-col bg-background">
 
       {/* ── HEADER ─────────────────────────────────────── */}
-      <header className="relative z-10 flex items-center gap-3 border-b border-zinc-200/70 bg-white/70 px-4 py-3 backdrop-blur-xl md:px-6 dark:border-[#2B3643]/60 dark:bg-[#0B0F14]/70">
+      <header className="relative z-10 flex min-h-18 items-center gap-3 border-b bg-card/95 px-3 py-3 backdrop-blur md:px-6">
         <Button
           variant="ghost"
           size="icon"
-          className="h-9 w-9 shrink-0 rounded-xl text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 md:hidden dark:text-[#AAB4C2] dark:hover:bg-[#1D2632] dark:hover:text-[#F7F9FC]"
+          className="h-11 w-11 shrink-0 rounded-xl text-muted-foreground hover:bg-accent md:hidden"
           onClick={() => setSelectedChat(null)}
           aria-label="Back to conversations"
         >
@@ -308,35 +510,38 @@ export default function ChatBox({
         <div className="relative">
           <Avatar className="h-11 w-11 ring-2 ring-white shadow-sm dark:ring-[#141A22]">
             <ProfileAvatarImage name={chatName} pic={chatPartner?.pic} />
-            <AvatarFallback className="bg-gradient-to-br from-[#2EE6D6]/30 to-[#0EA5A2]/30 text-sm font-semibold text-teal-900 dark:text-[#9BF9F0]">
+            <AvatarFallback className="bg-accent text-sm font-semibold text-accent-foreground">
               {chatName.charAt(0)}
             </AvatarFallback>
           </Avatar>
         </div>
 
         <div className="min-w-0 flex-1 leading-tight">
-          <h2 className="truncate text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-[#F7F9FC]">
+          <h2 className="truncate text-base font-semibold tracking-tight">
             {chatName}
           </h2>
           <div className="mt-0.5">
-            <p className="text-[11px] font-medium text-zinc-500 dark:text-[#AAB4C2]">
-              {socketConnected
+            <p className="text-xs text-muted-foreground">
+              {socketConnected && chatPartner && onlineUserIds.includes(chatPartner._id)
+                ? "Online"
+                : socketConnected
                 ? "Realtime connected"
                 : "Connecting to realtime…"}
             </p>
           </div>
         </div>
+        {selectedChat.isGroupChat && <GroupSettingsDialog chat={selectedChat} user={user} onChanged={setSelectedChat} onLeft={() => setSelectedChat(null)} />}
       </header>
 
       <FloatingReactions
         key={selectedChat._id}
         ref={floatingReactionsRef}
-        socket={socket}
+        socket={activeSocket}
         chatId={selectedChat._id}
       />
 
       {/* ── MESSAGES ───────────────────────────────────── */}
-      <div className="relative z-0 flex flex-1 flex-col-reverse overflow-y-auto px-4 py-6 md:px-8">
+      <div className="relative z-0 flex flex-1 flex-col-reverse overflow-y-auto px-3 py-5 sm:px-5 md:px-8">
         {isLoading ? (
           <div className="flex flex-1 items-center justify-center">
             <div className="flex flex-col items-center gap-2 text-zinc-500 dark:text-[#AAB4C2]">
@@ -376,11 +581,11 @@ export default function ChatBox({
                     key={`d-${idx}`}
                     className="my-4 flex items-center gap-3"
                   >
-                    <span className="h-px flex-1 bg-gradient-to-r from-transparent to-zinc-200 dark:to-[#2B3643]/60" />
-                    <span className="rounded-full border border-zinc-200/70 bg-white/70 px-3 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 backdrop-blur-md dark:border-[#2B3643]/60 dark:bg-[#141A22]/70 dark:text-[#AAB4C2]">
+                    <span className="h-px flex-1 bg-border" />
+                    <span className="rounded-full bg-muted px-3 py-1 text-[11px] font-semibold text-muted-foreground">
                       {item.label}
                     </span>
-                    <span className="h-px flex-1 bg-gradient-to-l from-transparent to-zinc-200 dark:to-[#2B3643]/60" />
+                    <span className="h-px flex-1 bg-border" />
                   </div>
                 );
               }
@@ -429,23 +634,29 @@ export default function ChatBox({
 
                     <div className="group/reaction relative">
                       <div
-                        className={`relative px-3.5 py-2 text-sm leading-relaxed shadow-sm transition-transform duration-200 hover:-translate-y-[1px] ${
+                        className={`relative px-3.5 py-2.5 text-sm leading-relaxed shadow-sm ${
                           isMe
-                            ? "bg-gradient-to-br from-[#2EE6D6] to-[#0EA5A2] text-[#052A28]"
-                            : "border border-zinc-200/70 bg-white text-zinc-900 dark:border-[#2B3643]/60 dark:bg-[#141A22] dark:text-[#F7F9FC]"
+                            ? "bg-primary text-primary-foreground"
+                            : "border bg-card text-card-foreground"
                         } ${bubbleRadius(isMe, item.isFirstInGroup, item.isLastInGroup)}`}
                       >
                         <span className="whitespace-pre-wrap break-words">
                           {msg.content}
                         </span>
+                        {(msg.attachments?.length ?? 0) > 0 && <div className={`mt-2 grid gap-1 ${msg.content ? "border-t border-current/15 pt-2" : ""}`}>
+                          {msg.attachments!.map((attachment) => <button key={attachment._id} type="button" onClick={() => void openAttachment(attachment._id)} className="flex max-w-xs items-center gap-2 rounded-lg bg-black/5 px-2 py-1.5 text-left text-xs underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 dark:bg-white/10" aria-label={`Open attachment ${attachment.fileName}`}>
+                            {attachment.contentType === "application/pdf" ? <FileText className="h-4 w-4 shrink-0" aria-hidden /> : <ImageIcon className="h-4 w-4 shrink-0" aria-hidden />}
+                            <span className="truncate">{attachment.fileName}</span><span className="shrink-0 opacity-60">{Math.ceil(attachment.size / 1024)} KB</span>
+                          </button>)}
+                        </div>}
 
                         {showTail && (
                           <span
                             aria-hidden
                             className={`absolute bottom-0 h-3 w-3 ${
                               isMe
-                                ? "-right-1 bg-[#0EA5A2]"
-                                : "-left-1 border-b border-l border-zinc-200/70 bg-white dark:border-[#2B3643]/60 dark:bg-[#141A22]"
+                                ? "-right-1 bg-primary"
+                                : "-left-1 border-b border-l bg-card"
                             }`}
                             style={{
                               clipPath: isMe
@@ -486,11 +697,13 @@ export default function ChatBox({
                     {/* Meta row */}
                     {item.isLastInGroup && (
                       <div
-                        className={`mt-1 flex items-center gap-1 px-1 text-[10px] font-medium tabular-nums text-zinc-400 opacity-0 transition-opacity group-hover/msg:opacity-100 dark:text-[#667085] ${
+                        className={`mt-1 flex items-center gap-1 px-1 text-[11px] font-medium tabular-nums text-muted-foreground ${
                           isMe ? "flex-row-reverse" : ""
                         }`}
                       >
                         <span>{formatTime(msg.createdAt)}</span>
+                        {isMe && msg._id === newestMessage?._id && selectedChat.receipt?.seen && <span aria-live="polite">Seen</span>}
+                        {isMe && msg._id === newestMessage?._id && selectedChat.isGroupChat && (selectedChat.receipt?.aggregateReadCount ?? 0) > 0 && <span aria-live="polite">Read by {selectedChat.receipt!.aggregateReadCount}</span>}
                       </div>
                     )}
                   </div>
@@ -501,7 +714,7 @@ export default function ChatBox({
             {/* Optimistic sending bubble */}
             {isSendingCurrentChat && (
               <div className="order-first mt-2 flex justify-end">
-                <div className="flex max-w-[78%] items-center gap-2 rounded-2xl rounded-br-md bg-gradient-to-br from-[#2EE6D6]/70 to-[#0EA5A2]/70 px-3.5 py-2 text-sm text-[#052A28] shadow-sm">
+                <div className="flex max-w-[78%] items-center gap-2 rounded-2xl rounded-br-md bg-primary/70 px-3.5 py-2.5 text-sm text-primary-foreground shadow-sm">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   <span className="opacity-90">Sending…</span>
                 </div>
@@ -551,8 +764,7 @@ export default function ChatBox({
                   aria-live="polite"
                   className="text-[10px] text-zinc-400 dark:text-[#667085]"
                 >
-                  {messages.length} messages loaded · page{" "}
-                  {lastLoadedPage.currentPage} of {lastLoadedPage.totalPages}
+                  {messages.length} messages loaded
                 </p>
               )}
             </div>
@@ -561,7 +773,9 @@ export default function ChatBox({
       </div>
 
       {/* ── COMPOSER ───────────────────────────────────── */}
-      <div className="relative z-10 border-t border-zinc-200/70 bg-white/70 px-4 py-3 backdrop-blur-xl md:px-6 md:py-4 dark:border-[#2B3643]/60 dark:bg-[#0B0F14]/70">
+      <div className="relative z-10 border-t bg-card/95 px-3 py-3 backdrop-blur sm:px-4 md:px-6 md:py-4">
+        <p aria-live="polite" className="mx-auto mb-1 h-4 max-w-3xl text-xs font-medium text-primary">{typingText}</p>
+        {downloadError && <p role="alert" className="mx-auto mb-2 max-w-3xl text-xs text-red-600">{downloadError}</p>}
         {hasSendErrorForCurrentChat && (
           <div id="send-message-error" className="mx-auto mb-3 max-w-3xl">
             <AsyncError
@@ -575,17 +789,19 @@ export default function ChatBox({
           </div>
         )}
 
+        <AttachmentComposer chatId={selectedChat._id} resetSignal={attachmentResetSignal} onChange={handleAttachmentChange} />
+
         <form
           onSubmit={handleSend}
           className="mx-auto flex max-w-3xl items-center gap-2"
         >
-          <div className="relative flex flex-1 items-center rounded-2xl border border-zinc-200/80 bg-zinc-100/70 px-3 shadow-sm transition-all focus-within:border-[#2EE6D6]/60 focus-within:bg-white focus-within:shadow-md focus-within:shadow-[#2EE6D6]/10 focus-within:ring-2 focus-within:ring-[#2EE6D6]/20 dark:border-[#2B3643]/60 dark:bg-[#141A22] dark:focus-within:bg-[#1D2632]">
+          <div className="relative flex flex-1 items-center rounded-2xl border bg-background px-3 shadow-sm focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20">
             <Input
               ref={inputRef}
               placeholder="Type a message…"
               value={newMessage}
               onChange={(e) => {
-                setNewMessage(e.target.value);
+                handleComposerChange(e.target.value);
                 if (hasSendErrorForCurrentChat) {
                   sendMessageMutation.reset();
                 }
@@ -597,7 +813,7 @@ export default function ChatBox({
                   ? "send-message-error"
                   : undefined
               }
-              className="h-11 flex-1 border-0 bg-transparent px-1 text-sm text-zinc-900 placeholder:text-zinc-400 shadow-none focus-visible:ring-0 dark:text-[#F7F9FC] dark:placeholder:text-[#667085]"
+              className="h-12 flex-1 border-0 bg-transparent px-1 text-sm shadow-none focus-visible:ring-0"
               disabled={isSendingCurrentChat}
             />
           </div>
@@ -605,8 +821,8 @@ export default function ChatBox({
           <Button
             type="submit"
             size="icon"
-            className="h-11 w-11 shrink-0 rounded-2xl bg-gradient-to-br from-[#2EE6D6] to-[#0EA5A2] text-[#062421] shadow-lg shadow-[#2EE6D6]/25 transition-all hover:scale-[1.03] hover:shadow-[#2EE6D6]/40 active:scale-95 disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none disabled:hover:scale-100"
-            disabled={isSendingCurrentChat || !newMessage.trim()}
+            className="h-12 w-12 shrink-0 rounded-2xl bg-primary text-primary-foreground shadow-sm disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={isSendingCurrentChat || attachmentsBlocked || (!newMessage.trim() && readyAttachmentIds.length === 0)}
             aria-label="Send message"
           >
             {isSendingCurrentChat ? (

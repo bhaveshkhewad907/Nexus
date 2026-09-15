@@ -2,7 +2,8 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const express = require("express");
 
-const { getHealth } = require("../src/controllers/healthController");
+const { getLiveness, getReadiness } = require("../src/controllers/healthController");
+const { setRedisDependencyStatus } = require("../src/config/dependencyState");
 const {
   AUTH_RATE_LIMIT,
   GENERAL_RATE_LIMIT,
@@ -11,6 +12,7 @@ const {
 const {
   createGracefulShutdown,
 } = require("../src/operations/gracefulShutdown");
+const { createRedisRuntime } = require("../src/services/redisService");
 
 function createResponse() {
   return {
@@ -27,17 +29,29 @@ function createResponse() {
   };
 }
 
-test("health handler always returns HTTP 200 with uptime and database state", () => {
+test("liveness always returns HTTP 200 while readiness reflects database state", () => {
   const response = createResponse();
 
-  getHealth({}, response);
+  getLiveness({}, response);
 
   assert.equal(response.statusCode, 200);
-  assert.ok(["ok", "degraded"].includes(response.body.status));
+  assert.equal(response.body.status, "ok");
   assert.equal(typeof response.body.uptimeSeconds, "number");
-  assert.equal(typeof response.body.database.readyState, "number");
-  assert.equal(typeof response.body.database.status, "string");
   assert.equal(Number.isNaN(Date.parse(response.body.timestamp)), false);
+
+  const readiness = createResponse();
+  getReadiness({}, readiness);
+  assert.ok([200, 503].includes(readiness.statusCode));
+  assert.ok(["ready", "not_ready"].includes(readiness.body.status));
+});
+
+test("readiness reports Redis separately and fails while distributed coordination is unavailable", () => {
+  setRedisDependencyStatus("unavailable");
+  const response = createResponse();
+  getReadiness({}, response);
+  assert.equal(response.statusCode, 503);
+  assert.equal(response.body.dependencies.redis, "unavailable");
+  setRedisDependencyStatus("disabled");
 });
 
 test("production limiter policy is stricter for authentication", () => {
@@ -81,13 +95,40 @@ test("rate limiter returns 429 after the configured request budget", async () =>
       (response) => response.status === 429,
     );
     assert.ok(limitedResponse);
-    assert.deepEqual(await limitedResponse.json(), {
-      message: "Test rate limit reached.",
-    });
+    const payload = await limitedResponse.json();
+    assert.equal(payload.error.code, "RATE_LIMITED");
+    assert.equal(payload.error.message, "Test rate limit reached.");
   } finally {
     await new Promise((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
     });
+  }
+});
+
+test("rate limiter fails closed with a stable retry contract when Redis is unavailable", async () => {
+  const app = express();
+  app.use(createRateLimiter({
+    limit: 2,
+    message: "unused",
+    limiter: { consume: async () => { throw new Error("redis unavailable"); } },
+  }));
+  app.get("/", (_req, res) => res.status(200).json({ ok: true }));
+
+  let server;
+  const url = await new Promise((resolve) => {
+    server = app.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      resolve(`http://127.0.0.1:${address.port}`);
+    });
+  });
+  try {
+    const response = await fetch(url);
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("retry-after"), "1");
+    const payload = await response.json();
+    assert.equal(payload.error.code, "RATE_LIMIT_SERVICE_UNAVAILABLE");
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
 });
 
@@ -97,6 +138,9 @@ test("graceful shutdown drains traffic and disconnects MongoDB only once", async
   const shutdown = createGracefulShutdown({
     closeTraffic: async () => {
       events.push("traffic");
+    },
+    disconnectCoordination: async () => {
+      events.push("coordination");
     },
     disconnectDatabase: async () => {
       events.push("database");
@@ -113,6 +157,12 @@ test("graceful shutdown drains traffic and disconnects MongoDB only once", async
 
   await Promise.all([shutdown("SIGTERM"), shutdown("SIGINT")]);
 
-  assert.deepEqual(events, ["traffic", "database"]);
+  assert.deepEqual(events, ["traffic", "coordination", "database"]);
   assert.deepEqual(exitCodes, [0]);
+});
+
+test("Redis runtime initialization rejects an unavailable coordination service", async () => {
+  await assert.rejects(
+    createRedisRuntime("redis://127.0.0.1:1", "startup-failure-test"),
+  );
 });

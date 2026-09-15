@@ -3,203 +3,149 @@ const { afterEach, test } = require("node:test");
 const mongoose = require("mongoose");
 
 const userRoutes = require("../src/routes/userRoutes").default;
-const {
-  allMessages,
-  sendMessage,
-} = require("../src/controllers/messageControllers");
+const { allMessages, sendMessage } = require("../src/controllers/messageControllers");
 const { Chat } = require("../src/models/chatModel");
 const { Message } = require("../src/models/messageModel");
 
-const originalMethods = {
+const originals = {
+  startSession: mongoose.startSession,
   chatExists: Chat.exists,
-  chatFindByIdAndUpdate: Chat.findByIdAndUpdate,
-  messageCountDocuments: Message.countDocuments,
+  chatFindOne: Chat.findOne,
+  chatUpdateOne: Chat.updateOne,
   messageCreate: Message.create,
   messageFind: Message.find,
+  messageFindOne: Message.findOne,
+  messageFindById: Message.findById,
 };
 
 afterEach(() => {
-  Chat.exists = originalMethods.chatExists;
-  Chat.findByIdAndUpdate = originalMethods.chatFindByIdAndUpdate;
-  Message.countDocuments = originalMethods.messageCountDocuments;
-  Message.create = originalMethods.messageCreate;
-  Message.find = originalMethods.messageFind;
+  mongoose.startSession = originals.startSession;
+  Chat.exists = originals.chatExists;
+  Chat.findOne = originals.chatFindOne;
+  Chat.updateOne = originals.chatUpdateOne;
+  Message.create = originals.messageCreate;
+  Message.find = originals.messageFind;
+  Message.findOne = originals.messageFindOne;
+  Message.findById = originals.messageFindById;
 });
 
-function createResponse() {
-  return {
-    statusCode: 200,
-    body: undefined,
-    status(code) {
-      this.statusCode = code;
-      return this;
-    },
-    send(payload) {
-      this.body = payload;
-      return this;
-    },
-    json(payload) {
-      this.body = payload;
-      return this;
-    },
-  };
-}
+const response = () => ({
+  statusCode: 200,
+  body: undefined,
+  locals: { requestId: "test-request" },
+  status(code) { this.statusCode = code; return this; },
+  send(payload) { this.body = payload; return this; },
+  json(payload) { this.body = payload; return this; },
+});
 
-function createAuthenticatedRequest(overrides = {}) {
-  return {
-    user: { _id: new mongoose.Types.ObjectId() },
-    body: {},
-    params: {},
-    query: {},
-    ...overrides,
-  };
-}
+const authenticatedRequest = (overrides = {}) => ({
+  user: { _id: new mongoose.Types.ObjectId() },
+  body: {},
+  params: {},
+  query: {},
+  ...overrides,
+});
 
 test("the public /all user route is not registered", () => {
-  const registeredPaths = userRoutes.stack
-    .map((layer) => layer.route?.path)
-    .filter(Boolean);
-
-  assert.equal(registeredPaths.includes("/all"), false);
+  const paths = userRoutes.stack.map((layer) => layer.route?.path).filter(Boolean);
+  assert.equal(paths.includes("/all"), false);
 });
 
 test("GET messages rejects an authenticated non-member before querying messages", async () => {
   const chatId = new mongoose.Types.ObjectId().toString();
-  let messageQueryExecuted = false;
-
+  let queried = false;
   Chat.exists = async () => null;
-  Message.find = () => {
-    messageQueryExecuted = true;
-    throw new Error("Message query must not execute for a non-member");
-  };
-
-  const request = createAuthenticatedRequest({ params: { chatId } });
-  const response = createResponse();
-
-  await allMessages(request, response);
-
-  assert.equal(response.statusCode, 403);
-  assert.deepEqual(response.body, {
-    message: "Not authorized to access this chat",
-  });
-  assert.equal(messageQueryExecuted, false);
+  Message.find = () => { queried = true; throw new Error("must not query"); };
+  const res = response();
+  await allMessages(authenticatedRequest({ params: { chatId } }), res, (error) => { throw error; });
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.body.error.code, "CHAT_ACCESS_DENIED");
+  assert.equal(queried, false);
 });
 
-test("POST message rejects an authenticated non-member before creating a message", async () => {
+test("POST message rejects an authenticated non-member before starting a transaction", async () => {
   const chatId = new mongoose.Types.ObjectId().toString();
-  let messageCreated = false;
-
+  let sessionStarted = false;
   Chat.exists = async () => null;
-  Message.create = async () => {
-    messageCreated = true;
-    throw new Error("Message creation must not execute for a non-member");
-  };
-
-  const request = createAuthenticatedRequest({
-    body: { chatId, content: "Unauthorized message" },
-  });
-  const response = createResponse();
-
-  await sendMessage(request, response);
-
-  assert.equal(response.statusCode, 403);
-  assert.deepEqual(response.body, {
-    message: "Not authorized to access this chat",
-  });
-  assert.equal(messageCreated, false);
+  mongoose.startSession = async () => { sessionStarted = true; throw new Error("must not start"); };
+  const res = response();
+  await sendMessage(authenticatedRequest({ body: {
+    chatId,
+    content: "Unauthorized message",
+    clientMessageId: crypto.randomUUID(),
+  } }), res, (error) => { throw error; });
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.body.error.code, "CHAT_ACCESS_DENIED");
+  assert.equal(sessionStarted, false);
 });
 
-test("GET messages returns data for a verified chat member", async () => {
+test("GET messages uses deterministic reverse ordering for a verified member", async () => {
   const chatId = new mongoose.Types.ObjectId();
-  const senderId = new mongoose.Types.ObjectId();
-  const messages = [
-    {
-      _id: new mongoose.Types.ObjectId(),
-      content: "Authorized message",
-      sender: senderId,
-      chat: chatId,
-    },
-  ];
-  let membershipFilter;
-  let messageFilter;
-
-  Chat.exists = async (filter) => {
-    membershipFilter = filter;
-    return { _id: chatId };
-  };
-  Message.find = (filter) => {
-    messageFilter = filter;
-    return {
-      populate() {
-        return this;
-      },
-      sort() {
-        return this;
-      },
-      skip() {
-        return this;
-      },
-      async limit() {
-        return messages;
-      },
-    };
-  };
-  Message.countDocuments = async () => 1;
-
-  const request = createAuthenticatedRequest({
-    params: { chatId: chatId.toString() },
+  const messages = [{
+    _id: new mongoose.Types.ObjectId(),
+    content: "Authorized message",
+    sender: new mongoose.Types.ObjectId(),
+    chat: chatId,
+    createdAt: new Date(),
+  }];
+  let capturedSort;
+  Chat.exists = async () => ({ _id: chatId });
+  Message.find = () => ({
+    populate() { return this; },
+    sort(value) { capturedSort = value; return this; },
+    async limit() { return messages; },
   });
-  const response = createResponse();
-
-  await allMessages(request, response);
-
-  assert.equal(response.statusCode, 200);
-  assert.equal(membershipFilter._id, chatId.toString());
-  assert.equal(membershipFilter.users, request.user._id);
-  assert.equal(messageFilter.chat, chatId);
-  assert.deepEqual(response.body.messages, messages);
-  assert.equal(response.body.hasMore, false);
+  const res = response();
+  res.locals.validatedQuery = { limit: 20 };
+  await allMessages(authenticatedRequest({ params: { chatId: chatId.toString() } }), res, (error) => { throw error; });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(capturedSort, { createdAt: -1, _id: -1 });
+  assert.deepEqual(res.body.messages, messages);
+  assert.equal(res.body.hasMore, false);
 });
 
-test("POST message creates data for a verified chat member", async () => {
+test("POST message creates and updates the chat in one transaction", async () => {
   const chatId = new mongoose.Types.ObjectId();
   const messageId = new mongoose.Types.ObjectId();
+  const clientMessageId = crypto.randomUUID();
+  const savedMessage = {
+    _id: messageId,
+    sender: new mongoose.Types.ObjectId(),
+    chat: { _id: chatId },
+    content: "Authorized message",
+    clientMessageId,
+    createdAt: new Date(),
+  };
+  let transactionRan = false;
   let createPayload;
-  let updateId;
-  let updatePayload;
 
   Chat.exists = async () => ({ _id: chatId });
-  Message.create = async (payload) => {
-    createPayload = payload;
-    return {
-      _id: messageId,
-      ...payload,
-      async populate() {
-        return this;
-      },
-    };
-  };
-  Chat.findByIdAndUpdate = async (id, payload) => {
-    updateId = id;
-    updatePayload = payload;
-    return { _id: id };
-  };
-
-  const request = createAuthenticatedRequest({
-    body: {
-      chatId: chatId.toString(),
-      content: "  Authorized message  ",
-    },
+  mongoose.startSession = async () => ({
+    async withTransaction(callback) { transactionRan = true; await callback(); },
+    async endSession() {},
   });
-  const response = createResponse();
+  Chat.findOne = () => ({ select() { return this; }, async session() { return { _id: chatId }; } });
+  Message.findOne = () => ({ async session() { return null; } });
+  Message.create = async (payload) => {
+    createPayload = payload[0];
+    return [{ _id: messageId }];
+  };
+  Chat.updateOne = async () => ({ matchedCount: 1 });
+  Message.findById = () => ({
+    populate() { return this; },
+    then(resolve) { resolve(savedMessage); },
+  });
 
-  await sendMessage(request, response);
+  const req = authenticatedRequest({
+    body: { chatId: chatId.toString(), content: "Authorized message", clientMessageId },
+  });
+  savedMessage.sender = req.user._id;
+  const res = response();
+  await sendMessage(req, res, (error) => { throw error; });
 
-  assert.equal(response.statusCode, 200);
-  assert.equal(createPayload.sender, request.user._id);
-  assert.equal(createPayload.chat, chatId);
-  assert.equal(createPayload.content, "Authorized message");
-  assert.equal(updateId, chatId);
-  assert.deepEqual(updatePayload, { latestMessage: messageId });
-  assert.equal(response.body._id, messageId);
+  assert.equal(res.statusCode, 201);
+  assert.equal(transactionRan, true);
+  assert.equal(createPayload.clientMessageId, clientMessageId);
+  assert.equal(createPayload.sender, req.user._id);
+  assert.equal(res.body._id, messageId);
 });

@@ -1,6 +1,5 @@
 import { z } from "zod";
 import {
-  MAX_GROUP_MEMBERS,
   MAX_MESSAGE_LENGTH,
   MAX_PAGE_SIZE,
   MAX_SEARCH_LENGTH,
@@ -91,10 +90,10 @@ const groupUsers = z.preprocess(
   },
   z
     .array(mongoId)
-    .min(2, "At least two other users are required")
+    .min(1, "At least one other user is required")
     .max(
-      MAX_GROUP_MEMBERS - 1,
-      `A group can contain at most ${MAX_GROUP_MEMBERS} members`,
+      499,
+      "A group can contain at most 500 members",
     )
     .refine(
       (users) => new Set(users).size === users.length,
@@ -113,6 +112,17 @@ export const createGroupChatBodySchema = z
   })
   .strict();
 
+export const groupIdParamsSchema = z.object({ groupId: mongoId }).strict();
+export const groupMemberParamsSchema = z.object({ groupId: mongoId, userId: mongoId }).strict();
+export const renameGroupBodySchema = z.object({
+  name: z.string().trim().min(2, "Group name must be at least 2 characters").max(80, "Group name must be at most 80 characters"),
+}).strict();
+export const addGroupMembersBodySchema = z.object({ users: z.array(mongoId).min(1).max(500)
+  .refine((users) => new Set(users.map((id) => id.toLowerCase())).size === users.length, "Group users must be unique") }).strict();
+export const transferOwnershipBodySchema = z.object({ userId: mongoId }).strict();
+export const changeGroupRoleBodySchema = z.object({ role: z.enum(["admin", "member"]) }).strict();
+export const markChatReadBodySchema = z.object({ messageId: mongoId }).strict();
+
 export const chatIdParamsSchema = z
   .object({
     chatId: mongoId,
@@ -121,12 +131,7 @@ export const chatIdParamsSchema = z
 
 export const messagePaginationQuerySchema = z
   .object({
-    page: z.coerce
-      .number()
-      .int("Page must be an integer")
-      .min(1, "Page must be at least 1")
-      .max(1_000_000, "Page is too large")
-      .default(1),
+    cursor: z.string().trim().min(1).max(256).optional(),
     limit: z.coerce
       .number()
       .int("Limit must be an integer")
@@ -141,11 +146,46 @@ export const createMessageBodySchema = z
     content: z
       .string()
       .trim()
-      .min(1, "Message content is required")
       .max(
         MAX_MESSAGE_LENGTH,
         `Message content must be at most ${MAX_MESSAGE_LENGTH} characters`,
-      ),
+      )
+      .default(""),
     chatId: mongoId,
+    clientMessageId: z.string().uuid("clientMessageId must be a UUID"),
+    attachments: z.array(mongoId).max(10).default([]),
+  })
+  .superRefine((value, context) => {
+    if (!value.content && value.attachments.length === 0) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "A message or attachment is required" });
+    }
+    if (new Set(value.attachments.map((id) => id.toLowerCase())).size !== value.attachments.length) {
+      context.addIssue({ code: z.ZodIssueCode.custom, path: ["attachments"], message: "Attachments must be unique" });
+    }
   })
   .strict();
+
+export const ALLOWED_MEDIA_TYPES = ["image/jpeg", "image/png", "image/webp", "application/pdf"] as const;
+
+export const createUploadIntentBodySchema = z.object({
+  chatId: mongoId,
+  clientUploadId: z.string().uuid(),
+  fileName: z.string().trim().min(1).max(180).refine((name) => !/[\u0000-\u001f\u007f/\\]/.test(name), "File name contains invalid characters"),
+  contentType: z.enum(ALLOWED_MEDIA_TYPES),
+  size: z.number().int().min(1).max(25 * 1024 * 1024),
+  checksum: z.string().regex(/^[A-Za-z0-9+/]{43}=$/, "checksum must be a base64 SHA-256 digest"),
+}).strict().superRefine((value, context) => {
+  const extension = value.fileName.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1];
+  const validExtensions: Record<string, string[]> = { "image/jpeg": ["jpg", "jpeg"], "image/png": ["png"], "image/webp": ["webp"], "application/pdf": ["pdf"] };
+  if (!extension || !validExtensions[value.contentType].includes(extension)) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ["fileName"], message: "File extension does not match its allowed content type" });
+  }
+});
+
+export const attachmentIdParamsSchema = z.object({ attachmentId: mongoId }).strict();
+
+export const notificationPaginationQuerySchema = z.object({ cursor: z.string().trim().min(1).max(256).optional(), limit: z.coerce.number().int().min(1).max(50).default(20) }).strict();
+export const notificationIdParamsSchema = z.object({ notificationId: mongoId }).strict();
+export const notificationPreferencesSchema = z.object({ pushEnabled: z.boolean().optional(), directMessages: z.boolean().optional(), groupMessages: z.boolean().optional() }).strict().refine((value)=>Object.keys(value).length>0,"At least one preference is required");
+export const pushSubscriptionSchema = z.object({ endpoint: z.string().url().max(4096).refine((value)=>new URL(value).protocol==="https:","Push endpoint must use HTTPS"), expirationTime: z.number().int().positive().nullable().optional(), keys: z.object({ p256dh: z.string().min(20).max(256), auth: z.string().min(8).max(256) }).strict() }).strict();
+export const pushUnsubscribeSchema = z.object({ endpoint: z.string().url().max(4096) }).strict();

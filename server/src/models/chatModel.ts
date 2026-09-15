@@ -7,7 +7,30 @@ export interface IChat extends Document {
   directChatKey?: string;
   latestMessage?: Types.ObjectId;
   groupAdmin?: Types.ObjectId;
+  memberships?: Array<{ user: Types.ObjectId; role: GroupRole; joinedAt: Date }>;
+  createdAt?: Date;
+  updatedAt?: Date;
+  readStates?: Array<{
+    user: Types.ObjectId;
+    lastReadMessage?: Types.ObjectId;
+    lastReadCreatedAt?: Date;
+  }>;
 }
+
+export const GROUP_ROLES = ["owner", "admin", "member"] as const;
+export type GroupRole = (typeof GROUP_ROLES)[number];
+
+const membershipSchema = new Schema({
+  user: { type: Schema.Types.ObjectId, ref: "User", required: true },
+  role: { type: String, enum: GROUP_ROLES, required: true },
+  joinedAt: { type: Date, required: true, default: Date.now },
+}, { _id: false });
+
+const readStateSchema = new Schema({
+  user: { type: Schema.Types.ObjectId, ref: "User", required: true },
+  lastReadMessage: { type: Schema.Types.ObjectId, ref: "Message" },
+  lastReadCreatedAt: { type: Date },
+}, { _id: false });
 
 const chatSchema = new Schema(
   {
@@ -22,6 +45,29 @@ const chatSchema = new Schema(
     },
     latestMessage: { type: Schema.Types.ObjectId, ref: "Message" },
     groupAdmin: { type: Schema.Types.ObjectId, ref: "User" }, // Required for managing groups
+    memberships: {
+      type: [membershipSchema],
+      default: undefined,
+      validate: [
+        {
+          validator: (memberships?: Array<{ user: Types.ObjectId }>) => !memberships || new Set(memberships.map((entry) => entry.user.toString())).size === memberships.length,
+          message: "Group memberships must be unique",
+        },
+        {
+          validator: (memberships?: Array<{ role: GroupRole }>) => !memberships?.length || memberships.filter((entry) => entry.role === "owner").length === 1,
+          message: "A group must have exactly one owner",
+        },
+      ],
+    },
+    readStates: {
+      type: [readStateSchema],
+      default: undefined,
+      select: false,
+      validate: {
+        validator: (states?: Array<{ user: Types.ObjectId }>) => !states || new Set(states.map((entry) => entry.user.toString())).size === states.length,
+        message: "Chat read states must be unique per user",
+      },
+    },
   },
   { timestamps: true },
 );

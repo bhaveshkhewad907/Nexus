@@ -4,8 +4,8 @@ import QueryProvider from "@/providers/QueryProvider";
 import ThemeProvider from "@/providers/AppThemeProvider";
 
 export const metadata: Metadata = {
-  title: "Nexus — Premium chat, refined.",
-  description: "Real-time messaging with a premium, modern experience.",
+  title: "Nexus — Realtime conversations",
+  description: "Responsive direct and group messaging in real time.",
 };
 
 export default function RootLayout({

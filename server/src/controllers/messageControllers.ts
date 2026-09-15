@@ -1,147 +1,191 @@
-import { Response } from "express";
-import mongoose from "mongoose";
+import { NextFunction, Response } from "express";
+import mongoose, { Types } from "mongoose";
 import { AuthRequest } from "../middlewares/authMiddleware";
-import { Message } from "../models/messageModel";
+import { Message, IMessage } from "../models/messageModel";
 import { Chat } from "../models/chatModel";
-import { MAX_MESSAGE_LENGTH, MAX_PAGE_SIZE } from "../config/limits";
+import { MAX_PAGE_SIZE } from "../config/limits";
+import { AppError, sendApiError } from "../lib/apiError";
+import { Attachment } from "../models/attachmentModel";
+import { getEnvironment } from "../config/environment";
+import { releaseMediaQuota } from "../services/mediaQuotaService";
+import { createMessageNotificationRecords } from "../services/notificationService";
+import { dispatchCommittedNotifications } from "../services/notificationRuntimeService";
 
-// @route   POST /api/message
-// @desc    Send a new message
-export const sendMessage = async (
-  req: AuthRequest,
-  res: Response,
-): Promise<void> => {
-  const { content, chatId } = req.body;
+interface MessageCursor {
+  createdAt: Date;
+  id: Types.ObjectId;
+}
 
-  if (
-    typeof content !== "string" ||
-    !content.trim() ||
-    content.trim().length > MAX_MESSAGE_LENGTH ||
-    typeof chatId !== "string"
-  ) {
-    res.status(400).send({ message: "Invalid data passed into request" });
-    return;
-  }
+const encodeCursor = (message: { createdAt: Date; _id: unknown }): string =>
+  Buffer.from(
+    JSON.stringify({ createdAt: message.createdAt.toISOString(), id: String(message._id) }),
+  ).toString("base64url");
 
-  if (!req.user) {
-    res.status(401).send({ message: "Not authorized" });
-    return;
-  }
-
-  if (!mongoose.isValidObjectId(chatId)) {
-    res.status(400).send({ message: "Invalid chat ID" });
-    return;
-  }
-
+const decodeCursor = (cursor?: string): MessageCursor | null => {
+  if (!cursor) return null;
   try {
-    const chatMembership = await Chat.exists({
-      _id: chatId,
-      users: req.user._id,
-    });
-
-    if (!chatMembership) {
-      res
-        .status(403)
-        .send({ message: "Not authorized to access this chat" });
-      return;
+    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as {
+      createdAt?: unknown;
+      id?: unknown;
+    };
+    if (typeof parsed.createdAt !== "string" || typeof parsed.id !== "string" || !Types.ObjectId.isValid(parsed.id)) {
+      return null;
     }
-
-    const message = await Message.create({
-      sender: req.user._id,
-      content: content.trim(),
-      chat: chatMembership._id,
-    });
-
-    await message.populate("sender", "name pic");
-    await message.populate({
-      path: "chat",
-      populate: {
-        path: "users",
-        select: "name pic email",
-      },
-    });
-
-    await Chat.findByIdAndUpdate(chatMembership._id, {
-      latestMessage: message._id,
-    });
-
-    res.json(message);
-  } catch (error: any) {
-    res.status(400);
-    throw new Error(error.message);
+    const createdAt = new Date(parsed.createdAt);
+    if (Number.isNaN(createdAt.getTime())) return null;
+    return { createdAt, id: new Types.ObjectId(parsed.id) };
+  } catch {
+    return null;
   }
 };
 
-// @route   GET /api/message/:chatId
-// @desc    Fetch all messages for a specific chat (WITH PAGINATION)
-export const allMessages = async (
-  req: AuthRequest,
-  res: Response,
-): Promise<void> => {
+const populateMessage = async (messageId: Types.ObjectId | string): Promise<IMessage> => {
+  const message = await Message.findById(messageId)
+    .populate("sender", "name pic email")
+    .populate("attachments", "originalName verifiedContentType verifiedSize state")
+    .populate({ path: "chat", populate: { path: "users", select: "name pic email" } });
+  if (!message) throw new AppError(500, "MESSAGE_READ_FAILED", "The saved message could not be loaded");
+  return message;
+};
+
+export const sendMessage = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
   if (!req.user) {
-    res.status(401).send({ message: "Not authorized" });
+    sendApiError(res, 401, "AUTH_REQUIRED", "Authentication is required");
     return;
   }
 
-  const { chatId } = req.params;
+  const { content, chatId, clientMessageId, attachments = [] } = req.body as {
+    content: string;
+    chatId: string;
+    clientMessageId: string;
+    attachments: string[];
+  };
+  const userId = req.user._id;
+  const initialMembership = await Chat.exists({ _id: chatId, users: userId });
+  if (!initialMembership) {
+    sendApiError(res, 403, "CHAT_ACCESS_DENIED", "You are not authorized to access this chat");
+    return;
+  }
+  const databaseSession = await mongoose.startSession();
+  let persistedId: Types.ObjectId | null = null;
+  let wasExisting = false;
+  let notificationIds: string[] = [];
+  let notificationRecipients: string[] = [];
 
-  if (!mongoose.isValidObjectId(chatId)) {
-    res.status(400).send({ message: "Invalid chat ID" });
+  try {
+    await databaseSession.withTransaction(async () => {
+      const chat = await Chat.findOne({ _id: chatId, users: userId }).select("_id users isGroupChat").session(databaseSession);
+      if (!chat) throw new AppError(403, "CHAT_ACCESS_DENIED", "You are not authorized to access this chat");
+
+      const existing = await Message.findOne({ sender: userId, clientMessageId }).session(databaseSession);
+      if (existing) {
+        const existingAttachments = (existing.attachments ?? []).map(String);
+        if (existing.chat.toString() !== chatId || existing.content !== content
+          || existingAttachments.length !== attachments.length || existingAttachments.some((id, index) => id !== attachments[index])) {
+          throw new AppError(409, "IDEMPOTENCY_KEY_CONFLICT", "This message identifier was already used");
+        }
+        persistedId = existing._id as Types.ObjectId;
+        wasExisting = true;
+        return;
+      }
+
+      const media = attachments.length > 0 ? getEnvironment().media : undefined;
+      if (media && attachments.length > media.maxAttachmentsPerMessage) throw new AppError(422, "ATTACHMENT_LIMIT_EXCEEDED", "Too many attachments were selected");
+      const readyAttachments = attachments.length === 0 ? [] : await Attachment.find({
+        _id: { $in: attachments }, uploader: userId, chat: chat._id, state: "ready", consumedByMessage: { $exists: false },
+      }).select("declaredSize +quotaReleased").session(databaseSession);
+      if (readyAttachments.length !== attachments.length) throw new AppError(409, "ATTACHMENT_NOT_READY", "Every attachment must be ready, owned by you, and unused");
+      const totalBytes = readyAttachments.reduce((sum, attachment) => sum + attachment.declaredSize, 0);
+      if (media && totalBytes > media.maxMessageBytes) throw new AppError(413, "MESSAGE_ATTACHMENTS_TOO_LARGE", "The attachments exceed the per-message limit");
+
+      const [created] = await Message.create(
+        [{ sender: userId, content, chat: chat._id, clientMessageId, attachments }],
+        { session: databaseSession },
+      );
+      if (attachments.length > 0) {
+        const consumed = await Attachment.updateMany(
+          { _id: { $in: attachments }, uploader: userId, chat: chat._id, state: "ready", consumedByMessage: { $exists: false } },
+          { $set: { consumedByMessage: created._id, consumedAt: new Date() } }, { session: databaseSession },
+        );
+        if (consumed.modifiedCount !== attachments.length) throw new AppError(409, "ATTACHMENT_CHANGED", "An attachment changed while sending the message");
+        for (const attachment of readyAttachments) {
+          if (!attachment.quotaReleased) {
+            await releaseMediaQuota(String(userId), chatId, attachment.declaredSize, databaseSession);
+            await Attachment.updateOne({ _id: attachment._id }, { $set: { quotaReleased: true } }, { session: databaseSession });
+          }
+        }
+      }
+      const updated = await Chat.updateOne(
+        { _id: chat._id, users: userId },
+        { $set: { latestMessage: created._id } },
+        { session: databaseSession },
+      );
+      if (updated.matchedCount !== 1) {
+        throw new AppError(409, "CHAT_CHANGED", "The conversation changed while sending the message");
+      }
+      const notifications = await createMessageNotificationRecords(chat, created._id as Types.ObjectId, userId, databaseSession, String(res.locals.requestId));
+      notificationIds = notifications.map((notification) => String(notification._id));
+      notificationRecipients = notifications.map((notification) => String(notification.recipient));
+      persistedId = created._id as Types.ObjectId;
+    });
+
+    if (!persistedId) throw new AppError(500, "MESSAGE_WRITE_FAILED", "The message could not be saved");
+    const message = await populateMessage(persistedId);
+    if (!wasExisting && notificationIds.length) void dispatchCommittedNotifications(notificationIds, notificationRecipients);
+    res.status(wasExisting ? 200 : 201).json(message);
+  } catch (error) {
+    next(error);
+  } finally {
+    await databaseSession.endSession();
+  }
+};
+
+export const allMessages = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
+  if (!req.user) {
+    sendApiError(res, 401, "AUTH_REQUIRED", "Authentication is required");
     return;
   }
 
   try {
-    const chatMembership = await Chat.exists({
-      _id: chatId,
-      users: req.user._id,
-    });
-
+    const { chatId } = req.params;
+    const chatMembership = await Chat.exists({ _id: chatId, users: req.user._id });
     if (!chatMembership) {
-      res
-        .status(403)
-        .send({ message: "Not authorized to access this chat" });
+      sendApiError(res, 403, "CHAT_ACCESS_DENIED", "You are not authorized to access this chat");
       return;
     }
 
-    // Grab page and limit from the query URL (e.g., ?page=1&limit=20)
-    // Default to page 1 and 20 messages per page if not provided
-    const validatedQuery = res.locals?.validatedQuery as
-      | { page?: number; limit?: number }
-      | undefined;
-    const requestedPage =
-      validatedQuery?.page ?? parseInt(req.query.page as string, 10);
-    const requestedLimit =
-      validatedQuery?.limit ?? parseInt(req.query.limit as string, 10);
-    const page = Number.isSafeInteger(requestedPage)
-      ? Math.max(1, requestedPage)
-      : 1;
-    const limit = Number.isSafeInteger(requestedLimit)
-      ? Math.min(MAX_PAGE_SIZE, Math.max(1, requestedLimit))
-      : 20;
+    const validatedQuery = res.locals.validatedQuery as { cursor?: string; limit?: number } | undefined;
+    const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, validatedQuery?.limit ?? 20));
+    const cursor = decodeCursor(validatedQuery?.cursor);
+    if (validatedQuery?.cursor && !cursor) {
+      sendApiError(res, 400, "INVALID_CURSOR", "The message cursor is invalid");
+      return;
+    }
 
-    // Calculate how many messages to skip to get to the correct page
-    const skip = (page - 1) * limit;
-
-    const messages = await Message.find({ chat: chatMembership._id })
+    const olderThan = cursor
+      ? {
+          $or: [
+            { createdAt: { $lt: cursor.createdAt } },
+            { createdAt: cursor.createdAt, _id: { $lt: cursor.id } },
+          ],
+        }
+      : {};
+    const results = await Message.find({ chat: chatMembership._id, ...olderThan })
       .populate("sender", "name pic email")
+      .populate("attachments", "originalName verifiedContentType verifiedSize state")
       .populate("chat")
-      .sort({ createdAt: -1 }) // Sort by newest first so we load the bottom of the chat
-      .skip(skip)
-      .limit(limit);
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(limit + 1);
+    const hasMore = results.length > limit;
+    const messages = hasMore ? results.slice(0, limit) : results;
+    const oldest = messages.length > 0 ? messages[messages.length - 1] : undefined;
 
-    // Get total count of messages for the frontend to know if there are more to load
-    const totalMessages = await Message.countDocuments({
-      chat: chatMembership._id,
-    });
-
-    res.json({
+    res.status(200).json({
       messages,
-      currentPage: page,
-      totalPages: Math.ceil(totalMessages / limit),
-      hasMore: page * limit < totalMessages,
+      hasMore,
+      nextCursor: hasMore && oldest ? encodeCursor(oldest) : null,
     });
-  } catch (error: any) {
-    res.status(400);
-    throw new Error(error.message);
+  } catch (error) {
+    next(error);
   }
 };

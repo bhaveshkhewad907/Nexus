@@ -20,6 +20,7 @@ test("REST and Socket.IO URLs are sourced from public environment variables", ()
   assert.match(chatBoxSource, /process\.env\.NEXT_PUBLIC_SOCKET_URL/);
   assert.doesNotMatch(apiSource, /localhost:5000/);
   assert.doesNotMatch(chatBoxSource, /localhost:5000/);
+  assert.match(chatBoxSource, /transports:\s*\["websocket"\]/);
 });
 
 test("the tracked client environment template documents both deployment URLs", () => {

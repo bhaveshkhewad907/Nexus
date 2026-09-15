@@ -1,10 +1,13 @@
 import { Request, Response, NextFunction } from "express";
-import jwt from "jsonwebtoken";
 import { User, IUser } from "../models/userModel";
+import { ACCESS_COOKIE, getRequestCookie } from "../lib/cookies";
+import { sendApiError } from "../lib/apiError";
+import { verifyAccessToken } from "../services/sessionService";
 
 // We extend the Express Request type to include our user object
 export interface AuthRequest extends Request {
   user?: IUser;
+  sessionId?: string;
 }
 
 export const protect = async (
@@ -12,37 +15,25 @@ export const protect = async (
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
-  let token;
-
-  if (
-    req.headers.authorization &&
-    req.headers.authorization.startsWith("Bearer")
-  ) {
-    try {
-      // Get the token from the header (Format: "Bearer <token>")
-      token = req.headers.authorization.split(" ")[1];
-
-      // Decode the token using your secret
-      const decoded = jwt.verify(token, process.env.JWT_SECRET as string) as {
-        id: string;
-      };
-
-      // Find the user in the database, EXCLUDE the password, and attach to the request
-      const user = await User.findById(decoded.id).select("-password");
-
-      if (!user) {
-        res.status(401).json({ message: "Not authorized, user not found" });
-        return;
-      }
-
-      req.user = user;
-      next();
-    } catch {
-      res.status(401).json({ message: "Not authorized, token failed" });
-    }
-  }
-
+  const token = getRequestCookie(req, ACCESS_COOKIE);
   if (!token) {
-    res.status(401).json({ message: "Not authorized, no token" });
+    sendApiError(res, 401, "AUTH_REQUIRED", "Authentication is required");
+    return;
   }
+
+  const claims = await verifyAccessToken(token);
+  if (!claims) {
+    sendApiError(res, 401, "SESSION_EXPIRED", "Your session has expired");
+    return;
+  }
+
+  const user = await User.findById(claims.sub).select("-password");
+  if (!user) {
+    sendApiError(res, 401, "SESSION_INVALID", "Your session is no longer valid");
+    return;
+  }
+
+  req.user = user;
+  req.sessionId = claims.sid;
+  next();
 };

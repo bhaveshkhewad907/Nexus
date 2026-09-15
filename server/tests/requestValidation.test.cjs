@@ -9,6 +9,8 @@ const {
   messagePaginationQuerySchema,
   registerBodySchema,
   userSearchQuerySchema,
+  markChatReadBodySchema,
+  createUploadIntentBodySchema,
 } = require("../src/validation/requestSchemas");
 const {
   validateRequest,
@@ -60,6 +62,24 @@ test("registration normalizes email before the controller receives it", () => {
   assert.equal(result.request.body.name, "Nexus User");
   assert.equal(result.request.body.email, "user.name@example.com");
   assert.equal(result.response.statusCode, 200);
+});
+
+test("attachment intents reject unsafe media and malformed checksums", () => {
+  const unsafe = createUploadIntentBodySchema.safeParse({
+    chatId: "507f1f77bcf86cd799439011", clientUploadId: crypto.randomUUID(), fileName: "payload.svg",
+    contentType: "image/svg+xml", size: 100, checksum: "not-a-checksum",
+  });
+  assert.equal(unsafe.success, false);
+  const valid = createUploadIntentBodySchema.safeParse({
+    chatId: "507f1f77bcf86cd799439011", clientUploadId: crypto.randomUUID(), fileName: "photo.webp",
+    contentType: "image/webp", size: 100, checksum: `${"A".repeat(43)}=`,
+  });
+  assert.equal(valid.success, true);
+});
+
+test("messages permit ready attachment references but reject empty payloads", () => {
+  assert.equal(createMessageBodySchema.safeParse({ chatId: "507f1f77bcf86cd799439011", clientMessageId: crypto.randomUUID(), content: "", attachments: [] }).success, false);
+  assert.equal(createMessageBodySchema.safeParse({ chatId: "507f1f77bcf86cd799439011", clientMessageId: crypto.randomUUID(), attachments: ["507f1f77bcf86cd799439012"] }).success, true);
 });
 
 test("registration rejects passwords that do not satisfy every strength rule", () => {
@@ -144,6 +164,7 @@ test("message validation accepts the maximum content size after trimming", () =>
       body: {
         content: ` ${"a".repeat(MAX_MESSAGE_LENGTH)} `,
         chatId: "507f1f77bcf86cd799439011",
+        clientMessageId: "550e8400-e29b-41d4-a716-446655440000",
       },
     },
   );
@@ -159,6 +180,7 @@ test("message validation rejects content over the maximum size", () => {
       body: {
         content: "a".repeat(MAX_MESSAGE_LENGTH + 1),
         chatId: "507f1f77bcf86cd799439011",
+        clientMessageId: "550e8400-e29b-41d4-a716-446655440000",
       },
     },
   );
@@ -188,7 +210,6 @@ test("pagination rejects oversized limits and stores parsed defaults", () => {
 
   assert.equal(valid.nextCalls, 1);
   assert.deepEqual(valid.response.locals.validatedQuery, {
-    page: 1,
     limit: 20,
   });
 });
@@ -230,4 +251,11 @@ test("group chat validation rejects duplicate members", () => {
   assert.equal(result.nextCalls, 0);
   assert.equal(result.response.statusCode, 400);
   assert.equal(result.response.body.errors[0].path, "body.users");
+});
+
+test("read cursor validation rejects malformed and unexpected message identifiers", () => {
+  const malformed = runValidation({ body: markChatReadBodySchema }, { body: { messageId: "bad" } });
+  const unexpected = runValidation({ body: markChatReadBodySchema }, { body: { messageId: "507f1f77bcf86cd799439011", userId: "507f191e810c19729de860ea" } });
+  assert.equal(malformed.response.statusCode, 400);
+  assert.equal(unexpected.response.statusCode, 400);
 });

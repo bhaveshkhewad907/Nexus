@@ -2,341 +2,163 @@ const assert = require("node:assert/strict");
 const { afterEach, test } = require("node:test");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
-
-const {
-  createSocketAuthenticator,
-  registerSocketHandlers,
-} = require("../src/socket/socketSecurity");
+const { loadEnvironment } = require("../src/config/environment");
+const { Session } = require("../src/models/sessionModel");
 const { User } = require("../src/models/userModel");
 const { Chat } = require("../src/models/chatModel");
 const { Message } = require("../src/models/messageModel");
+const { createSocketAuthenticator, registerSocketHandlers } = require("../src/socket/socketSecurity");
 
-const JWT_SECRET = "socket-test-secret";
-const originalMethods = {
+const secret = "socket-unit-secret-that-is-at-least-32-characters-long";
+loadEnvironment({
+  NODE_ENV: "test",
+  MONGO_URI: "mongodb://127.0.0.1:27017/nexus_test",
+  JWT_SECRET: secret,
+  CLIENT_URLS: "http://localhost:3000",
+});
+
+const originals = {
+  sessionExists: Session.exists,
   userExists: User.exists,
   chatExists: Chat.exists,
   chatFindOne: Chat.findOne,
   messageExists: Message.exists,
 };
-
 afterEach(() => {
-  User.exists = originalMethods.userExists;
-  Chat.exists = originalMethods.chatExists;
-  Chat.findOne = originalMethods.chatFindOne;
-  Message.exists = originalMethods.messageExists;
+  Session.exists = originals.sessionExists;
+  User.exists = originals.userExists;
+  Chat.exists = originals.chatExists;
+  Chat.findOne = originals.chatFindOne;
+  Message.exists = originals.messageExists;
 });
 
-function createSocket({ token, userId } = {}) {
+const accessToken = (userId, sessionId = new mongoose.Types.ObjectId().toString()) => jwt.sign(
+  { sid: sessionId, family: crypto.randomUUID(), type: "access" },
+  secret,
+  { subject: userId, issuer: "nexus-api", audience: "nexus-web", algorithm: "HS256", expiresIn: "15m" },
+);
+
+const authenticate = (cookie) => new Promise((resolve) => {
+  const socket = { handshake: { headers: cookie ? { cookie } : {} }, data: {} };
+  createSocketAuthenticator()(socket, (error) => resolve({ socket, error }));
+});
+
+const fakeSocket = (userId) => {
   const handlers = new Map();
-  const joinedRooms = [];
-  const emittedEvents = [];
-  const broadcasts = [];
-
-  return {
+  const joined = [];
+  const left = [];
+  const emitted = [];
+  const socket = {
     id: "socket-test-id",
-    handshake: { auth: token ? { token } : {} },
-    data: userId ? { userId } : {},
-    handlers,
-    joinedRooms,
-    emittedEvents,
-    broadcasts,
-    async join(room) {
-      joinedRooms.push(room);
-    },
-    emit(event, payload) {
-      emittedEvents.push({ event, payload });
-    },
-    on(event, handler) {
-      handlers.set(event, handler);
-    },
-    to(room) {
-      return {
-        emit(event, payload) {
-          broadcasts.push({ room, event, payload });
-        },
-      };
-    },
+    data: { userId },
+    async join(room) { joined.push(room); },
+    async leave(room) { left.push(room); },
+    emit(event, payload) { emitted.push({ event, payload }); },
+    to(room) { return { emit(event, payload) { emitted.push({ room, event, payload }); } }; },
+    on(event, handler) { handlers.set(event, handler); },
   };
-}
+  return { socket, handlers, joined, left, emitted };
+};
 
-async function authenticate(socket) {
-  let middlewareError;
-  await createSocketAuthenticator(JWT_SECRET)(socket, (error) => {
-    middlewareError = error;
-  });
-  return middlewareError;
-}
-
-test("socket handshake rejects a missing JWT", async () => {
-  const socket = createSocket();
-
-  const error = await authenticate(socket);
-
-  assert.equal(error?.message, "Authentication required");
-  assert.equal(socket.data.userId, undefined);
+const invoke = async (handlers, event, payload) => new Promise((resolve) => {
+  handlers.get(event)(payload, resolve);
 });
 
-test("socket handshake rejects an invalid JWT", async () => {
-  const socket = createSocket({ token: "not-a-valid-token" });
-
-  const error = await authenticate(socket);
-
-  assert.equal(error?.message, "Authentication failed");
-  assert.equal(socket.data.userId, undefined);
+test("socket handshake rejects a missing cookie session", async () => {
+  const result = await authenticate();
+  assert.equal(result.error.message, "SESSION_REQUIRED");
 });
 
-test("socket handshake binds identity from a verified JWT and database user", async () => {
-  const userId = new mongoose.Types.ObjectId();
-  const token = jwt.sign({ id: userId.toString() }, JWT_SECRET);
-  let userFilter;
-
-  User.exists = async (filter) => {
-    userFilter = filter;
-    return { _id: userId };
-  };
-
-  const socket = createSocket({ token });
-  const error = await authenticate(socket);
-
-  assert.equal(error, undefined);
-  assert.equal(userFilter._id, userId.toString());
-  assert.equal(socket.data.userId, userId.toString());
+test("socket handshake rejects an invalid access cookie", async () => {
+  const result = await authenticate("nexus_access=invalid");
+  assert.equal(result.error.message, "SESSION_INVALID");
 });
 
-test("socket handshake rejects a valid JWT for a deleted user", async () => {
-  const userId = new mongoose.Types.ObjectId();
-  const token = jwt.sign({ id: userId.toString() }, JWT_SECRET);
+test("socket handshake binds identity only from an active server-side session", async () => {
+  const userId = new mongoose.Types.ObjectId().toString();
+  Session.exists = async () => ({ _id: new mongoose.Types.ObjectId() });
+  User.exists = async () => ({ _id: new mongoose.Types.ObjectId(userId) });
+  const result = await authenticate(`nexus_access=${accessToken(userId)}`);
+  assert.equal(result.error, undefined);
+  assert.equal(result.socket.data.userId, userId);
+  assert.equal(typeof result.socket.data.sessionId, "string");
+});
 
+test("socket handshake rejects a deleted user", async () => {
+  const userId = new mongoose.Types.ObjectId().toString();
+  Session.exists = async () => ({ _id: new mongoose.Types.ObjectId() });
   User.exists = async () => null;
-
-  const socket = createSocket({ token });
-  const error = await authenticate(socket);
-
-  assert.equal(error?.message, "Authentication failed");
-  assert.equal(socket.data.userId, undefined);
+  const result = await authenticate(`nexus_access=${accessToken(userId)}`);
+  assert.equal(result.error.message, "SESSION_INVALID");
 });
 
-test("join chat rejects a non-member without joining the chat room", async () => {
+test("join and leave chat enforce membership and return structured acknowledgements", async () => {
   const userId = new mongoose.Types.ObjectId().toString();
   const chatId = new mongoose.Types.ObjectId().toString();
-  const socket = createSocket({ userId });
+  const state = fakeSocket(userId);
+  await registerSocketHandlers(state.socket);
 
   Chat.exists = async () => null;
-
-  await registerSocketHandlers(socket);
-
-  let acknowledgement;
-  await socket.handlers.get("join chat")(chatId, (result) => {
-    acknowledgement = result;
-  });
-
-  assert.deepEqual(acknowledgement, {
-    ok: false,
-    error: "Not authorized to join this chat",
-  });
-  assert.deepEqual(socket.joinedRooms, [`user:${userId}`]);
-});
-
-test("join chat allows a verified member into the namespaced room", async () => {
-  const userId = new mongoose.Types.ObjectId().toString();
-  const chatId = new mongoose.Types.ObjectId().toString();
-  const socket = createSocket({ userId });
-  let membershipFilter;
-
-  Chat.exists = async (filter) => {
-    membershipFilter = filter;
-    return { _id: chatId };
-  };
-
-  await registerSocketHandlers(socket);
-
-  let acknowledgement;
-  await socket.handlers.get("join chat")(chatId, (result) => {
-    acknowledgement = result;
-  });
-
-  assert.equal(membershipFilter._id, chatId);
-  assert.equal(membershipFilter.users, userId);
-  assert.deepEqual(acknowledgement, { ok: true });
-  assert.deepEqual(socket.joinedRooms, [
-    `user:${userId}`,
-    `chat:${chatId}`,
-  ]);
-});
-
-test("emoji blast rejects malformed chat and emoji payloads before querying", async () => {
-  const authenticatedUserId = new mongoose.Types.ObjectId().toString();
-  const socket = createSocket({ userId: authenticatedUserId });
-  let chatQueried = false;
-
-  Chat.exists = async () => {
-    chatQueried = true;
-    return { _id: new mongoose.Types.ObjectId() };
-  };
-
-  await registerSocketHandlers(socket);
-
-  let acknowledgement;
-  await socket.handlers.get("emoji_blast")(
-    { chatId: "not-a-chat-id", emoji: "not-an-emoji" },
-    (result) => {
-      acknowledgement = result;
-    },
-  );
-
-  assert.deepEqual(acknowledgement, {
-    ok: false,
-    error: "Invalid emoji blast payload",
-  });
-  assert.equal(chatQueried, false);
-  assert.deepEqual(socket.broadcasts, []);
-});
-
-test("emoji blast rejects an authenticated non-member", async () => {
-  const authenticatedUserId = new mongoose.Types.ObjectId().toString();
-  const chatId = new mongoose.Types.ObjectId().toString();
-  const socket = createSocket({ userId: authenticatedUserId });
-  let membershipFilter;
-
-  Chat.exists = async (filter) => {
-    membershipFilter = filter;
-    return null;
-  };
-
-  await registerSocketHandlers(socket);
-
-  let acknowledgement;
-  await socket.handlers.get("emoji_blast")(
-    { chatId, emoji: "🔥" },
-    (result) => {
-      acknowledgement = result;
-    },
-  );
-
-  assert.equal(membershipFilter._id, chatId);
-  assert.equal(membershipFilter.users, authenticatedUserId);
-  assert.deepEqual(acknowledgement, {
-    ok: false,
-    error: "Not authorized to react in this chat",
-  });
-  assert.deepEqual(socket.broadcasts, []);
-});
-
-test("emoji blast broadcasts an ephemeral payload only to the authorized chat room", async () => {
-  const authenticatedUserId = new mongoose.Types.ObjectId().toString();
-  const chatId = new mongoose.Types.ObjectId().toString();
-  const socket = createSocket({ userId: authenticatedUserId });
+  const denied = await invoke(state.handlers, "join chat", chatId);
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, "CHAT_ACCESS_DENIED");
 
   Chat.exists = async () => ({ _id: chatId });
-
-  await registerSocketHandlers(socket);
-
-  let acknowledgement;
-  await socket.handlers.get("emoji_blast")(
-    { chatId, emoji: "❤️" },
-    (result) => {
-      acknowledgement = result;
-    },
-  );
-
-  assert.deepEqual(acknowledgement, { ok: true });
-  assert.deepEqual(socket.broadcasts, [
-    {
-      room: `chat:${chatId}`,
-      event: "emoji_blast",
-      payload: {
-        chatId,
-        emoji: "❤️",
-        senderId: authenticatedUserId,
-      },
-    },
-  ]);
+  const joined = await invoke(state.handlers, "join chat", chatId);
+  assert.equal(joined.ok, true);
+  assert.ok(state.joined.includes(`chat:${chatId}`));
+  const left = await invoke(state.handlers, "leave chat", chatId);
+  assert.equal(left.ok, true);
+  assert.ok(state.left.includes(`chat:${chatId}`));
 });
 
-test("new message rejects a payload whose sender is not the authenticated user", async () => {
-  const authenticatedUserId = new mongoose.Types.ObjectId().toString();
-  const otherUserId = new mongoose.Types.ObjectId().toString();
+test("emoji blasts validate input, authorize membership, and target only committed member rooms", async () => {
+  const userId = new mongoose.Types.ObjectId().toString();
+  const recipientId = new mongoose.Types.ObjectId();
+  const chatId = new mongoose.Types.ObjectId().toString();
+  const state = fakeSocket(userId);
+  await registerSocketHandlers(state.socket);
+
+  const invalid = await invoke(state.handlers, "emoji_blast", { chatId: "bad", emoji: "x" });
+  assert.equal(invalid.error.code, "INVALID_EMOJI_BLAST");
+  Chat.findOne = () => ({ async select() { return null; } });
+  const denied = await invoke(state.handlers, "emoji_blast", { chatId, emoji: "🔥" });
+  assert.equal(denied.error.code, "CHAT_ACCESS_DENIED");
+  Chat.findOne = () => ({ async select() { return { users: [new mongoose.Types.ObjectId(userId), recipientId] }; } });
+  const allowed = await invoke(state.handlers, "emoji_blast", { chatId, emoji: "🔥" });
+  assert.equal(allowed.ok, true);
+  assert.ok(state.emitted.some((entry) => entry.room === `user:${recipientId}` && entry.event === "emoji_blast"));
+});
+
+test("message notifications require a persisted message from the authenticated member", async () => {
+  const userId = new mongoose.Types.ObjectId().toString();
+  const recipientId = new mongoose.Types.ObjectId();
   const chatId = new mongoose.Types.ObjectId().toString();
   const messageId = new mongoose.Types.ObjectId().toString();
-  const socket = createSocket({ userId: authenticatedUserId });
-  let chatQueried = false;
+  const state = fakeSocket(userId);
+  await registerSocketHandlers(state.socket);
 
-  Chat.findOne = () => {
-    chatQueried = true;
-    throw new Error("Chat lookup must not run for an impersonated sender");
-  };
-
-  await registerSocketHandlers(socket);
-
-  let acknowledgement;
-  await socket.handlers.get("new message")(
-    {
-      _id: messageId,
-      chat: { _id: chatId },
-      sender: { _id: otherUserId },
-    },
-    (result) => {
-      acknowledgement = result;
-    },
-  );
-
-  assert.deepEqual(acknowledgement, {
-    ok: false,
-    error: "Invalid message payload",
-  });
-  assert.equal(chatQueried, false);
-  assert.deepEqual(socket.broadcasts, []);
+  const invalid = await invoke(state.handlers, "new message", { messageId: "bad", chatId });
+  assert.equal(invalid.error.code, "INVALID_MESSAGE_NOTIFICATION");
+  Chat.findOne = () => ({ async select() { return { users: [new mongoose.Types.ObjectId(userId), recipientId] }; } });
+  Message.exists = async () => ({ _id: messageId });
+  const allowed = await invoke(state.handlers, "new message", { messageId, chatId });
+  assert.equal(allowed.ok, true);
+  assert.ok(state.emitted.some((entry) => entry.room === `user:${recipientId}` && entry.event === "message received"));
 });
 
-test("new message broadcasts only after chat and persisted-message verification", async () => {
-  const authenticatedUserId = new mongoose.Types.ObjectId();
+test("typing events validate membership and target only current member user rooms", async () => {
+  const userId = new mongoose.Types.ObjectId().toString();
   const recipientId = new mongoose.Types.ObjectId();
-  const chatId = new mongoose.Types.ObjectId();
-  const messageId = new mongoose.Types.ObjectId();
-  const socket = createSocket({
-    userId: authenticatedUserId.toString(),
-  });
-  let chatFilter;
-  let messageFilter;
-
-  Chat.findOne = (filter) => {
-    chatFilter = filter;
-    return {
-      async select() {
-        return { users: [authenticatedUserId, recipientId] };
-      },
-    };
-  };
-  Message.exists = async (filter) => {
-    messageFilter = filter;
-    return { _id: messageId };
-  };
-
-  await registerSocketHandlers(socket);
-
-  const payload = {
-    _id: messageId.toString(),
-    chat: { _id: chatId.toString() },
-    sender: { _id: authenticatedUserId.toString() },
-    content: "Verified message",
-  };
-  let acknowledgement;
-
-  await socket.handlers.get("new message")(payload, (result) => {
-    acknowledgement = result;
-  });
-
-  assert.equal(chatFilter._id, chatId.toString());
-  assert.equal(chatFilter.users, authenticatedUserId.toString());
-  assert.equal(messageFilter._id, messageId.toString());
-  assert.equal(messageFilter.chat, chatId.toString());
-  assert.equal(messageFilter.sender, authenticatedUserId.toString());
-  assert.deepEqual(acknowledgement, { ok: true });
-  assert.deepEqual(socket.broadcasts, [
-    {
-      room: `user:${recipientId.toString()}`,
-      event: "message received",
-      payload,
-    },
-  ]);
+  const chatId = new mongoose.Types.ObjectId().toString();
+  const state = fakeSocket(userId);
+  await registerSocketHandlers(state.socket);
+  assert.equal((await invoke(state.handlers, "typing:start", "invalid")).error.code, "INVALID_CHAT_ID");
+  Chat.findOne = () => ({ async select() { return null; } });
+  assert.equal((await invoke(state.handlers, "typing:start", chatId)).error.code, "CHAT_ACCESS_DENIED");
+  Chat.findOne = () => ({ async select() { return { users: [new mongoose.Types.ObjectId(userId), recipientId] }; } });
+  assert.equal((await invoke(state.handlers, "typing:start", chatId)).ok, true);
+  assert.ok(state.emitted.some((entry) => entry.room === `user:${recipientId}` && entry.event === "typing:update" && entry.payload.typing === true));
+  assert.equal((await invoke(state.handlers, "typing:stop", chatId)).ok, true);
+  assert.ok(state.emitted.some((entry) => entry.event === "typing:update" && entry.payload.typing === false));
 });

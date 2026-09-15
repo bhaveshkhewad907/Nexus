@@ -64,11 +64,17 @@ function findSchemaIndex(model, expectedFields) {
     );
 }
 
-test("message pagination has a chat and reverse-createdAt compound index", () => {
-  const index = findSchemaIndex(Message, { chat: 1, createdAt: -1 });
+test("message cursor pagination has a deterministic chat, createdAt, and id index", () => {
+  const index = findSchemaIndex(Message, { chat: 1, createdAt: -1, _id: -1 });
 
   assert.ok(index);
-  assert.equal(index[1].name, "messages_by_chat_and_created_at");
+  assert.equal(index[1].name, "messages_by_chat_created_at_and_id");
+});
+
+test("message retries have a unique sender and client identifier index", () => {
+  const index = findSchemaIndex(Message, { sender: 1, clientMessageId: 1 });
+  assert.ok(index);
+  assert.equal(index[1].unique, true);
 });
 
 test("chat membership queries have a member and recency compound index", () => {
@@ -76,6 +82,23 @@ test("chat membership queries have a member and recency compound index", () => {
 
   assert.ok(index);
   assert.equal(index[1].name, "chats_by_member_and_updated_at");
+});
+
+test("group membership model rejects duplicates and requires exactly one owner", async () => {
+  const owner = new mongoose.Types.ObjectId();
+  const duplicate = new Chat({ chatName: "Duplicate", isGroupChat: true, users: [owner], memberships: [
+    { user: owner, role: "owner" }, { user: owner, role: "member" },
+  ] });
+  await assert.rejects(() => duplicate.validate(), /unique/);
+  const ownerless = new Chat({ chatName: "Ownerless", isGroupChat: true, users: [owner], memberships: [{ user: owner, role: "member" }] });
+  await assert.rejects(() => ownerless.validate(), /exactly one owner/);
+});
+
+test("chat read state is private by default and rejects duplicate user cursors", async () => {
+  assert.equal(Chat.schema.path("readStates").options.select, false);
+  const user = new mongoose.Types.ObjectId();
+  const chat = new Chat({ chatName: "Read state", users: [user], readStates: [{ user }, { user }] });
+  await assert.rejects(() => chat.validate(), /unique per user/);
 });
 
 test("chat listing uses direct membership equality and reverse-recency sort", async () => {
@@ -86,6 +109,9 @@ test("chat listing uses direct membership equality and reverse-recency sort", as
   Chat.find = (filter) => {
     capturedFilter = filter;
     return {
+      select() {
+        return this;
+      },
       populate() {
         return this;
       },
@@ -165,7 +191,7 @@ test("direct-chat creation uses one atomic upsert with a deterministic key", asy
     [currentUserId, targetUserId].sort(),
   );
   assert.equal(capturedOptions.upsert, true);
-  assert.equal(capturedOptions.new, true);
+  assert.equal(capturedOptions.returnDocument, "after");
   assert.equal(capturedOptions.runValidators, true);
   assert.equal(response.body, chatDocument);
   assert.equal(chatDocument.populateCalls.length, 2);

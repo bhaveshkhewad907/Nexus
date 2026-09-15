@@ -6,6 +6,7 @@ interface ShutdownLogger {
 interface GracefulShutdownOptions {
   closeTraffic: () => Promise<void>;
   disconnectDatabase: () => Promise<void>;
+  disconnectCoordination?: () => Promise<void>;
   exit?: (code: number) => void;
   forceTimeoutMs?: number;
   logger?: ShutdownLogger;
@@ -14,6 +15,7 @@ interface GracefulShutdownOptions {
 export const createGracefulShutdown = ({
   closeTraffic,
   disconnectDatabase,
+  disconnectCoordination = async () => undefined,
   exit = (code) => process.exit(code),
   forceTimeoutMs = 10_000,
   logger = console,
@@ -37,9 +39,10 @@ export const createGracefulShutdown = ({
       try {
         // Socket.IO closes its attached HTTP server after disconnecting clients.
         await closeTraffic();
+        await disconnectCoordination();
         await disconnectDatabase();
         clearTimeout(forceExitTimer);
-        logger.info("[Shutdown] HTTP, Socket.IO, and MongoDB closed");
+        logger.info("[Shutdown] HTTP, Socket.IO, Redis, and MongoDB closed");
         exit(0);
       } catch (error) {
         clearTimeout(forceExitTimer);

@@ -1,0 +1,11 @@
+import express from "express";
+import { protect } from "../middlewares/authMiddleware";
+import { validateRequest } from "../middlewares/validateRequest";
+import { getNotificationInbox,getUnreadNotificationCount,markNotificationRead,markAllNotificationsRead,getNotificationNavigation,getNotificationPreferences,updateNotificationPreferences,subscribePush,unsubscribePush } from "../controllers/notificationControllers";
+import { notificationPaginationQuerySchema,notificationIdParamsSchema,notificationPreferencesSchema,pushSubscriptionSchema,pushUnsubscribeSchema } from "../validation/requestSchemas";
+const router=express.Router();router.use(protect);
+router.get("/",validateRequest({query:notificationPaginationQuerySchema}),getNotificationInbox);router.get("/unread-count",getUnreadNotificationCount);
+router.get("/preferences",getNotificationPreferences);router.patch("/preferences",validateRequest({body:notificationPreferencesSchema}),updateNotificationPreferences);
+router.post("/subscriptions",validateRequest({body:pushSubscriptionSchema}),subscribePush);router.delete("/subscriptions",validateRequest({body:pushUnsubscribeSchema}),unsubscribePush);
+router.post("/read-all",markAllNotificationsRead);router.post("/:notificationId/read",validateRequest({params:notificationIdParamsSchema}),markNotificationRead);router.get("/:notificationId/navigation",validateRequest({params:notificationIdParamsSchema}),getNotificationNavigation);
+export default router;

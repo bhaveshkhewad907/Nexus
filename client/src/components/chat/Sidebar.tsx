@@ -1,8 +1,9 @@
 "use client";
 
 import { useState, useMemo } from "react";
+import { useRouter } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { fetchChats, searchUsers, accessOrCreateChat } from "@/lib/api";
+import { fetchChats, searchUsers, accessOrCreateChat, logoutUser } from "@/lib/api";
 import type {
   AuthenticatedUser,
   ChatData,
@@ -14,7 +15,9 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import AsyncError from "@/components/chat/AsyncError";
 import ProfileAvatarImage from "@/components/chat/ProfileAvatarImage";
-import { useTheme } from "next-themes";
+import { NewGroupDialog } from "@/components/chat/GroupDialogs";
+import NotificationCenter from "@/components/chat/NotificationCenter";
+import { useAppTheme } from "@/providers/AppThemeProvider";
 import {
   Dialog,
   DialogContent,
@@ -28,9 +31,10 @@ import {
   Search,
   Loader2,
   MessageSquarePlus,
-  Sparkles,
+  MessageSquareText,
   Sun,
   Moon,
+  LogOut,
 } from "lucide-react";
 /**
  * Sidebar — Premium redesign
@@ -55,13 +59,17 @@ export default function Sidebar({
   setSelectedChat: (chat: ChatData) => void;
 }) {
   const queryClient = useQueryClient();
+  const router = useRouter();
 
-  const { resolvedTheme, setTheme } = useTheme();
+  const { resolvedTheme, setTheme } = useAppTheme();
 
   const [search, setSearch] = useState("");
   const [searchResults, setSearchResults] = useState<UserProfile[]>([]);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [filter, setFilter] = useState(""); // sidebar-local filter (UI only)
+  const { data: onlineUserIds = [] } = useQuery<string[]>({
+    queryKey: ["presence"], queryFn: async () => [], initialData: [], enabled: false,
+  });
 
   const {
     data: chats,
@@ -71,24 +79,31 @@ export default function Sidebar({
     isLoading,
     refetch: refetchChats,
   } = useQuery({
-    queryKey: ["chats", user.token],
-    queryFn: () => fetchChats(user.token),
+    queryKey: ["chats"],
+    queryFn: fetchChats,
   });
 
   const searchMutation = useMutation({
-    mutationFn: (query: string) => searchUsers(query, user.token),
+    mutationFn: (query: string) => searchUsers(query),
     onSuccess: (data) => setSearchResults(data),
   });
 
   const createChatMutation = useMutation({
-    mutationFn: (targetUserId: string) =>
-      accessOrCreateChat(targetUserId, user.token),
+    mutationFn: (targetUserId: string) => accessOrCreateChat(targetUserId),
     onSuccess: (data) => {
-      queryClient.invalidateQueries({ queryKey: ["chats", user.token] });
+      queryClient.invalidateQueries({ queryKey: ["chats"] });
       setSelectedChat(data);
       setIsDialogOpen(false);
       setSearch("");
       setSearchResults([]);
+    },
+  });
+
+  const logoutMutation = useMutation({
+    mutationFn: logoutUser,
+    onSuccess: () => {
+      queryClient.clear();
+      router.replace("/");
     },
   });
 
@@ -136,38 +151,37 @@ export default function Sidebar({
     <aside
       className={`${
         selectedChat ? "hidden md:flex" : "flex"
-      } relative h-full w-full flex-col border-r border-zinc-200/70 bg-white md:w-[340px] lg:w-[380px] dark:border-[#2B3643]/60 dark:bg-[#0B0F14]`}
+    } relative h-full w-full flex-col border-r bg-sidebar md:w-[340px] lg:w-[380px]`}
     >
-      {/* Ambient teal glow (decorative, GPU-cheap) */}
-      <div
-        aria-hidden
-        className="pointer-events-none absolute -top-24 -left-16 h-64 w-64 rounded-full bg-teal-300/20 blur-3xl dark:bg-[#2EE6D6]/10"
-      />
-
       {/* ── HEADER ─────────────────────────────────────── */}
       <div className="relative z-10 flex items-center justify-between gap-2 px-5 pt-5 pb-3">
         <div className="flex items-center gap-2.5">
-          <div className="relative flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#2EE6D6] to-[#0EA5A2] shadow-lg shadow-[#2EE6D6]/30 ring-1 ring-white/40 dark:ring-white/10">
-            <Sparkles className="h-4 w-4 text-[#062421]" strokeWidth={2.5} />
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary text-primary-foreground">
+            <MessageSquareText className="h-5 w-5" strokeWidth={2.2} />
           </div>
           <div className="leading-tight">
-            <h2 className="text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-[#F7F9FC]">
+            <h2 className="text-base font-semibold tracking-tight">
               Nexus
             </h2>
-            <p className="text-[11px] font-medium text-zinc-500 dark:text-[#667085]">
+            <p className="text-xs text-muted-foreground">
               {chats?.length ?? 0} conversations
             </p>
           </div>
         </div>
 
         <div className="flex items-center">
+          <NotificationCenter onOpenChat={(chatId) => {
+            const chat = queryClient.getQueryData<ChatData[]>(["chats"])?.find((item) => item._id === chatId);
+            if (chat) setSelectedChat(chat);
+            else void refetchChats().then(({ data }) => { const refreshed = data?.find((item) => item._id === chatId); if (refreshed) setSelectedChat(refreshed); });
+          }} />
           <Button
             variant="ghost"
             size="icon"
             onClick={() =>
               setTheme(resolvedTheme === "dark" ? "light" : "dark")
             }
-            className="h-8 w-8 rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:text-[#AAB4C2] dark:hover:bg-[#1D2632] dark:hover:text-[#F7F9FC]"
+            className="h-11 w-11 rounded-xl text-muted-foreground hover:bg-accent hover:text-accent-foreground"
             aria-label="Toggle theme"
           >
             {resolvedTheme === "dark" ? (
@@ -182,20 +196,21 @@ export default function Sidebar({
       {/* ── SEARCH + NEW ───────────────────────────────── */}
       <div className="relative z-10 flex items-center gap-2 px-5 pb-3">
         <div className="group relative flex-1">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-zinc-400 transition-colors group-focus-within:text-[#2EE6D6] dark:text-[#667085]" />
+          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors group-focus-within:text-primary" />
           <Input
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Search conversations"
-            className="h-10 rounded-xl border-zinc-200/80 bg-zinc-100/70 pl-9 text-sm text-zinc-900 placeholder:text-zinc-400 shadow-none transition-all focus-visible:border-[#2EE6D6]/60 focus-visible:bg-white focus-visible:ring-2 focus-visible:ring-[#2EE6D6]/25 dark:border-[#2B3643]/60 dark:bg-[#141A22] dark:text-[#F7F9FC] dark:placeholder:text-[#667085] dark:focus-visible:bg-[#1D2632]"
+            className="h-11 rounded-xl bg-background pl-9 text-sm shadow-none"
           />
         </div>
 
+        <NewGroupDialog onCreated={setSelectedChat} />
         <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
           <DialogTrigger asChild>
             <Button
               size="icon"
-              className="h-10 w-10 shrink-0 rounded-xl bg-gradient-to-br from-[#2EE6D6] to-[#0EA5A2] text-[#062421] shadow-md shadow-[#2EE6D6]/25 transition-all hover:scale-[1.03] hover:shadow-[#2EE6D6]/40 active:scale-95"
+              className="h-11 w-11 shrink-0 rounded-xl bg-primary text-primary-foreground"
               aria-label="New conversation"
             >
               <Plus className="h-5 w-5" strokeWidth={2.5} />
@@ -404,15 +419,15 @@ export default function Sidebar({
                 key={chat._id}
                 type="button"
                 onClick={() => setSelectedChat(chat)}
-                className={`group relative flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all duration-200 ${
+                className={`group relative flex min-h-16 w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors ${
                   isSelected
-                    ? "bg-gradient-to-r from-[#2EE6D6]/15 via-[#2EE6D6]/5 to-transparent shadow-sm ring-1 ring-[#2EE6D6]/25 dark:from-[#2EE6D6]/15 dark:via-[#141A22] dark:to-[#141A22]"
-                    : "hover:bg-zinc-100/70 dark:hover:bg-[#141A22]"
+                    ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                    : "hover:bg-muted"
                 }`}
               >
                 {/* Left accent bar for active state */}
                 <span
-                  className={`absolute top-3 bottom-3 left-0 w-[3px] rounded-full bg-gradient-to-b from-[#2EE6D6] to-[#0EA5A2] transition-all ${
+                  className={`absolute top-3 bottom-3 left-0 w-[3px] rounded-full bg-primary transition-opacity ${
                     isSelected ? "opacity-100" : "opacity-0"
                   }`}
                 />
@@ -427,6 +442,7 @@ export default function Sidebar({
                       {displayName?.charAt(0)}
                     </AvatarFallback>
                   </Avatar>
+                  {displayUser && onlineUserIds.includes(displayUser._id) && <span className="absolute right-0 bottom-0 h-3 w-3 rounded-full border-2 border-white bg-emerald-500 dark:border-[#0B0F14]" aria-label={`${displayUser.name} is online`} />}
                 </div>
 
                 <div className="min-w-0 flex-1">
@@ -465,6 +481,7 @@ export default function Sidebar({
                     )}
                   </div>
                 </div>
+                {(chat.unreadCount ?? 0) > 0 && <span aria-label={`${chat.unreadCount} unread messages`} className="min-w-5 rounded-full bg-[#0EA5A2] px-1.5 py-0.5 text-center text-[10px] font-bold text-white">{chat.unreadCount! > 99 ? "99+" : chat.unreadCount}</span>}
               </button>
             );
           })}
@@ -472,9 +489,9 @@ export default function Sidebar({
       </ScrollArea>
 
       {/* ── FOOTER (current user) ─────────────────────── */}
-      <div className="relative z-10 mx-3 mb-3 flex items-center gap-3 rounded-2xl border border-zinc-200/70 bg-white/60 p-2.5 backdrop-blur-md dark:border-[#2B3643]/60 dark:bg-[#141A22]/60">
+      <div className="relative z-10 mx-3 mb-3 flex items-center gap-3 rounded-2xl border bg-card p-3">
         <div>
-          <Avatar className="h-9 w-9 ring-2 ring-[#2EE6D6]/30">
+          <Avatar className="h-10 w-10 ring-1 ring-border">
             <ProfileAvatarImage name={user.name} pic={user.pic} />
             <AvatarFallback className="bg-gradient-to-br from-[#2EE6D6]/40 to-[#0EA5A2]/40 text-xs font-semibold text-teal-900 dark:text-[#9BF9F0]">
               {user.name?.charAt(0)}
@@ -489,6 +506,18 @@ export default function Sidebar({
             {user.email}
           </p>
         </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          onClick={() => logoutMutation.mutate()}
+          disabled={logoutMutation.isPending}
+          aria-label="Log out"
+          title="Log out"
+          className="h-11 w-11 shrink-0 rounded-xl text-muted-foreground hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30 dark:hover:text-red-300"
+        >
+          {logoutMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogOut className="h-4 w-4" />}
+        </Button>
       </div>
     </aside>
   );

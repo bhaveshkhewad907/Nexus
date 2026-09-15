@@ -48,6 +48,9 @@ jobs:
       - name: Test client
         run: npm test
 
+      - name: Audit client production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Build client
         run: npm run build
 
@@ -82,5 +85,181 @@ jobs:
       - name: Test server
         run: npm test
 
+      - name: Test server integration boundaries
+        run: npm run test:integration
+        env:
+          MONGOMS_VERSION: 7.0.24
+
+      - name: Audit server production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Build server
         run: npm run build
+
+  e2e:
+    name: Direct and group messaging browser E2E
+    needs: [client, server]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: |
+            client/package-lock.json
+            server/package-lock.json
+
+      - name: Install client dependencies
+        run: npm ci
+        working-directory: client
+
+      - name: Install server dependencies
+        run: npm ci
+        working-directory: server
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+        working-directory: client
+
+      - name: Run browser E2E tests
+        run: npm run test:e2e
+        working-directory: client
+        env:
+          MONGOMS_VERSION: 7.0.24
+
+  distributed:
+    name: Multi-instance Redis integration
+    needs: [server]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - name: Install server dependencies
+        run: npm ci
+      - name: Run real Redis multi-instance suite
+        run: npm run test:distributed
+        env:
+          MONGOMS_VERSION: 7.0.24
+          TEST_REDIS_URL: redis://127.0.0.1:6379
+
+  media:
+    name: Secure media integration
+    needs: [server]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+      clamav:
+        image: clamav/clamav:1.4
+        ports: ["3310:3310"]
+        options: >-
+          --health-cmd "clamdscan --ping 3"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 30
+          --health-start-period 60s
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - name: Start private MinIO test storage
+        run: docker run -d --name nexus-minio -p 9000:9000 -e MINIO_ROOT_USER=nexus-test -e MINIO_ROOT_PASSWORD=nexus-test-secret -e MINIO_API_CORS_ALLOW_ORIGIN=http://localhost:3000 minio/minio:RELEASE.2025-04-22T22-12-26Z server /data
+      - name: Wait for MinIO
+        run: timeout 60 bash -c 'until curl --fail --silent http://127.0.0.1:9000/minio/health/ready; do sleep 2; done'
+      - name: Run real attachment lifecycle suite
+        run: npm run test:media
+        env:
+          TEST_MEDIA: "1"
+          TEST_REDIS_URL: redis://127.0.0.1:6379
+          TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          TEST_CLAMAV_HOST: 127.0.0.1
+          MONGOMS_VERSION: 7.0.24
+      - name: Install browser client
+        run: npm ci
+        working-directory: client
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+        working-directory: client
+      - name: Run secure media browser flow
+        run: node e2e/run-e2e.mjs e2e/secure-media.spec.ts
+        working-directory: client
+        env:
+          TEST_MEDIA: "1"
+          TEST_REDIS_URL: redis://127.0.0.1:6379
+          TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          TEST_CLAMAV_HOST: 127.0.0.1
+          MONGOMS_VERSION: 7.0.24
+
+  notifications:
+    name: Durable notifications and browser push
+    needs: [server, client]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            client/package-lock.json
+      - run: npm ci
+        working-directory: server
+      - name: Run real MongoDB and Redis notification suite
+        run: npm run test:notifications
+        working-directory: server
+        env:
+          TEST_NOTIFICATIONS: "1"
+          TEST_REDIS_URL: redis://127.0.0.1:6379/13
+          MONGOMS_VERSION: 7.0.24
+      - run: npm ci
+        working-directory: client
+      - run: npx playwright install --with-deps chromium
+        working-directory: client
+      - name: Run notification browser flow
+        run: node e2e/run-e2e.mjs e2e/notifications.spec.ts
+        working-directory: client
+        env:
+          TEST_NOTIFICATIONS: "1"
+          TEST_REDIS_URL: redis://127.0.0.1:6379/12
+          MONGOMS_VERSION: 7.0.24

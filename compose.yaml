@@ -1,0 +1,101 @@
+name: nexus-local
+
+services:
+  mongo:
+    image: mongo:7.0
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    ports:
+      - "27017:27017"
+    volumes:
+      - nexus-mongo:/data/db
+    networks: [nexus-local]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  mongo-init:
+    image: mongo:7.0
+    depends_on:
+      mongo:
+        condition: service_healthy
+    restart: "no"
+    entrypoint:
+      - mongosh
+      - --host
+      - mongo:27017
+      - --quiet
+      - --eval
+      - >-
+        try { rs.status() } catch (error) {
+          rs.initiate({_id:'rs0',members:[{_id:0,host:'localhost:27017'}]})
+        };
+        while (!db.hello().isWritablePrimary) { sleep(500) }
+    networks: [nexus-local]
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - nexus-redis:/data
+    networks: [nexus-local]
+
+  minio:
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: nexus-local-access
+      MINIO_ROOT_PASSWORD: nexus-local-secret-change-me
+      MINIO_API_CORS_ALLOW_ORIGIN: http://localhost:3000
+    ports: ["9000:9000", "9001:9001"]
+    volumes: ["nexus-minio:/data"]
+    networks: [nexus-local]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio-init:
+    image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+    depends_on:
+      minio: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["mc alias set local http://minio:9000 nexus-local-access nexus-local-secret-change-me && mc mb --ignore-existing local/nexus-private && mc anonymous set none local/nexus-private"]
+    restart: "no"
+    networks: [nexus-local]
+
+  clamav:
+    image: clamav/clamav:1.4
+    ports: ["3310:3310"]
+    volumes: ["nexus-clamav:/var/lib/clamav"]
+    networks: [nexus-local]
+    healthcheck:
+      test: ["CMD-SHELL", "clamdscan --ping 3"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+volumes:
+  nexus-mongo:
+    name: nexus-local-mongo
+  nexus-redis:
+    name: nexus-local-redis
+  nexus-minio:
+    name: nexus-local-minio
+  nexus-clamav:
+    name: nexus-local-clamav
+
+networks:
+  nexus-local:
+    name: nexus-local
+    driver: bridge

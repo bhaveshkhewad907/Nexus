@@ -1,0 +1,37 @@
+name: Staging release smoke gate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - name: Verify staging health, sessions, persistence, and realtime fan-out
+        run: npm run smoke:staging
+        env:
+          SMOKE_ENVIRONMENT: staging
+          SMOKE_ALLOW_WRITES: DEDICATED_ACCOUNTS_ONLY
+          SMOKE_API_ORIGIN_A: ${{ secrets.SMOKE_API_ORIGIN_A }}
+          SMOKE_API_ORIGIN_B: ${{ secrets.SMOKE_API_ORIGIN_B }}
+          SMOKE_SOCKET_ORIGIN_A: ${{ secrets.SMOKE_SOCKET_ORIGIN_A }}
+          SMOKE_SOCKET_ORIGIN_B: ${{ secrets.SMOKE_SOCKET_ORIGIN_B }}
+          SMOKE_ACCOUNT_A_EMAIL: ${{ secrets.SMOKE_ACCOUNT_A_EMAIL }}
+          SMOKE_ACCOUNT_A_PASSWORD: ${{ secrets.SMOKE_ACCOUNT_A_PASSWORD }}
+          SMOKE_ACCOUNT_B_EMAIL: ${{ secrets.SMOKE_ACCOUNT_B_EMAIL }}
+          SMOKE_ACCOUNT_B_PASSWORD: ${{ secrets.SMOKE_ACCOUNT_B_PASSWORD }}
